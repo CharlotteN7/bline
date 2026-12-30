@@ -1,0 +1,97 @@
+namespace bline.mcp;
+
+test "cp5 protocol: closed tool set, retryability, and playbook metadata" {
+    let names = tool_names()
+    assert names.len() == 16u64
+    assert is_known_tool("safe_read_file")
+    assert is_known_tool("safe_write_file")
+    assert is_known_tool("safe_delete_file")
+    assert is_known_tool("mask_text")
+    assert is_known_tool("scan_path")
+    assert is_known_tool("checkpoint")
+    assert is_known_tool("status")
+    assert is_known_tool("diff")
+    assert is_known_tool("log")
+    assert is_known_tool("rewind")
+    assert is_known_tool("sync_push")
+    assert is_known_tool("sync_pull")
+    assert is_known_tool("sync_merge")
+    assert is_known_tool("merge_commit")
+    assert is_known_tool("merge_abort")
+    assert is_known_tool("merge_take")
+    assert !is_known_tool("restore_text")
+    assert !is_known_tool("trust_add")
+    assert !is_known_tool("remote_add")
+    assert !is_known_tool("vault_read")
+    let i = 0u64
+    while i < names.len() {
+        let j = i + 1u64
+        while j < names.len() {
+            assert names[i] != names[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert retryable_for("Busy")
+    assert retryable_for("UnknownToken")
+    assert retryable_for("MergeInProgress")
+    assert !retryable_for("InvalidArguments")
+    assert !retryable_for("InvalidPath")
+    let pb = playbook()
+    assert pb.contains("safe_read_file")
+    assert pb.contains("safe_write_file")
+    assert pb.contains("dry_run")
+    assert pb.contains("merge_take")
+    let tools = build_tools()?
+    assert tools.len() == 16u64
+    for t in tools {
+        if t.annotations is .Some(a) {
+            assert a.open_world_hint == .Some(false)
+            if t.name == "status" || t.name == "log" || t.name == "scan_path" {
+                assert a.read_only_hint == .Some(true)
+            } else {
+                assert a.read_only_hint == .Some(false)
+            }
+        }
+    }
+}
+
+@tag("native")
+test "cp5 dispatch: masked write/read, checkpoint, errors, and deterministic status" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-cp5-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let _ = bline.store.init_store(root.clone())?
+        let s1 = dispatch(root.clone(), "status".clone(), "{}".clone())
+        assert !s1.is_error
+        assert s1.payload_json.contains("\"clean\":true")
+        let s2 = dispatch(root.clone(), "status".clone(), "{}".clone())
+        assert s1.payload_json == s2.payload_json
+
+        let w = dispatch(root.clone(), "safe_write_file".clone(), "{\"path\":\"a.txt\",\"content\":\"hello\"}".clone())
+        assert !w.is_error
+        let r = dispatch(root.clone(), "safe_read_file".clone(), "{\"path\":\"a.txt\"}".clone())
+        assert !r.is_error
+        assert r.payload_json.contains("hello")
+
+        let bad = dispatch(root.clone(), "safe_write_file".clone(), "{\"path\":\"bad.txt\",\"content\":\"[SECRET_999]\"}".clone())
+        assert bad.is_error
+        assert bad.payload_json.contains("UnknownToken")
+        assert bad.payload_json.contains("\"retryable\":true")
+        assert bad.payload_json.contains("\"hint\"")
+
+        let unknown = dispatch(root.clone(), "restore_text".clone(), "{}".clone())
+        assert unknown.is_error
+        assert unknown.payload_json.contains("UnknownTool")
+
+        let c = dispatch(root.clone(), "checkpoint".clone(), "{\"message\":\"cp5\"}".clone())
+        assert !c.is_error
+        assert c.payload_json.contains("\"checkpoint\"")
+
+        let m = dispatch(root.clone(), "mask_text".clone(), "{\"text\":\"key sk-abcdefghijklmnop1234\",\"terms\":[]}".clone())
+        assert !m.is_error
+        assert m.payload_json.contains("[SECRET_1]")
+        assert !m.payload_json.contains("sk-abcdefghijklmnop1234")
+    }
+}
