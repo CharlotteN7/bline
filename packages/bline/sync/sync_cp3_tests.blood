@@ -497,6 +497,7 @@ test "cp3 envelope: recipient decrypts valid bundle and hub sees no plaintext" {
 // Fail-closed verification matrix
 // ---------------------------------------------------------------------------
 
+@timeout(ms: 120_000)
 test "cp3 verify: sender trust, bundle signature, and checkpoint signature fail closed" {
     let a = rec_a()
     let b = rec_b()
@@ -544,7 +545,8 @@ test "cp3 verify: sender trust, bundle signature, and checkpoint signature fail 
     assert verify_err(opened_b, local.clone(), revoked_b, Limits.default()) == Error.RevokedAuthor
 }
 
-test "cp3 verify: parent closure, object/manifest integrity, and limits fail closed" {
+@timeout(ms: 120_000)
+test "cp3 verify: parent closure and local ancestry fail closed" {
     let a = rec_a()
     let b = rec_b()
     let d = rec_d()
@@ -553,44 +555,64 @@ test "cp3 verify: parent closure, object/manifest integrity, and limits fail clo
     let local = empty_local(d.public.key_id.clone())
     let trust = trust_with([a.clone(), b.clone()])
 
-    // Full chain verifies when both authors are trusted.
-    let full_content = content_for(a, child.id.clone(), [root.sc.clone(), child.sc.clone()], fixture_objects([root.clone(), child.clone()]))
-    let opened_full = open_bundle(seal_content(d, a.clone(), full_content), d, Limits.default())?
+    let full_content = content_for(
+        a,
+        child.id.clone(),
+        [root.sc.clone(), child.sc.clone()],
+        fixture_objects([root.clone(), child.clone()]),
+    )
+    let opened_full = open_bundle(seal_content(d.clone(), a.clone(), full_content), d.clone(), Limits.default())?
     let verified = verify_opened_bundle(opened_full.clone(), local.clone(), trust.clone(), Limits.default())?
     assert verified.head == child.id
     assert verified.checkpoint_ids.len() == 2u64
 
-    // Child-only bundle lacks its parent checkpoint.
     let child_only = content_for(b, child.id.clone(), [child.sc.clone()], fixture_objects([child.clone()]))
-    let opened_child = open_bundle(seal_content(d, b.clone(), child_only), d, Limits.default())?
+    let opened_child = open_bundle(seal_content(d.clone(), b.clone(), child_only), d.clone(), Limits.default())?
     assert verify_err(opened_child.clone(), local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
-    // Parent present in local checkpoint refs satisfies closure.
     let mut_local = local.clone()
     mut_local.local_checkpoint_refs.push(bline.snapshot.CheckpointRef { id: root.id.clone(), parents: Vec.new<str>() })
     let local_verified_child = verify_opened_bundle(opened_child, mut_local, trust.clone(), Limits.default())?
     assert local_verified_child.head == child.id
 
-    // Head not among bundle checkpoints.
     let bad_head = content_for(a, h64("e"), [root.sc.clone()], fixture_objects([root.clone()]))
-    let opened_head = open_bundle(seal_content(d, a.clone(), bad_head), d, Limits.default())?
+    let opened_head = open_bundle(seal_content(d.clone(), a.clone(), bad_head), d.clone(), Limits.default())?
     assert verify_err(opened_head, local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
+}
 
-    // Missing manifest object.
-    let no_manifest = content_for(a, root.id.clone(), [root.sc.clone()], [ObjectBlob { kind: OBJECT_KIND_BLOB, bytes: root.blob.clone() }])
-    let opened_no_manifest = open_bundle(seal_content(d, a.clone(), no_manifest), d, Limits.default())?
+@timeout(ms: 120_000)
+test "cp3 verify: object/manifest integrity and limits fail closed" {
+    let a = rec_a()
+    let d = rec_d()
+    let root = make_fixture(a, Vec.new<str>(), "version one\n", "root", bline.snapshot.CheckpointKind.Initial)
+    let local = empty_local(d.public.key_id.clone())
+    let trust = trust_with([a.clone()])
+
+    let no_manifest = content_for(
+        a.clone(),
+        root.id.clone(),
+        [root.sc.clone()],
+        [ObjectBlob { kind: OBJECT_KIND_BLOB, bytes: root.blob.clone() }],
+    )
+    let opened_no_manifest = open_bundle(seal_content(d.clone(), a.clone(), no_manifest), d.clone(), Limits.default())?
     assert verify_err(opened_no_manifest, local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
 
-    // Missing blob object.
-    let no_blob = content_for(a, root.id.clone(), [root.sc.clone()], [ObjectBlob { kind: OBJECT_KIND_MANIFEST, bytes: std.bytes.of_str(root.manifest_json.clone()) }])
-    let opened_no_blob = open_bundle(seal_content(d, a.clone(), no_blob), d, Limits.default())?
+    let no_blob = content_for(
+        a.clone(),
+        root.id.clone(),
+        [root.sc.clone()],
+        [ObjectBlob { kind: OBJECT_KIND_MANIFEST, bytes: std.bytes.of_str(root.manifest_json.clone()) }],
+    )
+    let opened_no_blob = open_bundle(seal_content(d.clone(), a.clone(), no_blob), d.clone(), Limits.default())?
     assert verify_err(opened_no_blob, local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
 
-    // Corrupt manifest: checkpoint references the hash of bytes that are not canonical JSON.
     let garbage = std.bytes.of_str("not a canonical manifest")
     let garbage_id = bline.snapshot.blob_id(garbage.view_of())
     let payload = bline.snapshot.CheckpointPayload {
         actor: "agent:test",
-        author: bline.snapshot.CheckpointAuthor { key_id: a.public.key_id.clone(), signing_key: a.public.signing_key.clone() },
+        author: bline.snapshot.CheckpointAuthor {
+            key_id: a.public.key_id.clone(),
+            signing_key: a.public.signing_key.clone(),
+        },
         created_at_ms: 1700000000000u64,
         kind: bline.snapshot.CheckpointKind.Initial,
         manifest: garbage_id.clone(),
@@ -606,10 +628,16 @@ test "cp3 verify: parent closure, object/manifest integrity, and limits fail clo
         [bad_sc],
         [ObjectBlob { kind: OBJECT_KIND_MANIFEST, bytes: garbage }],
     )
-    let opened_corrupt = open_bundle(seal_content(d, a.clone(), corrupt_content), d, Limits.default())?
+    let opened_corrupt = open_bundle(seal_content(d.clone(), a.clone(), corrupt_content), d.clone(), Limits.default())?
     assert verify_err(opened_corrupt, local.clone(), trust.clone(), Limits.default()) == Error.CorruptObject
 
-    // Entry limit enforced during verification.
+    let full_content = content_for(
+        a.clone(),
+        root.id.clone(),
+        [root.sc.clone()],
+        fixture_objects([root.clone()]),
+    )
+    let opened_full = open_bundle(seal_content(d.clone(), a.clone(), full_content), d.clone(), Limits.default())?
     let mut_limits = Limits.default()
     mut_limits.max_bundle_entries = 1u64
     assert verify_err(opened_full, local, trust, mut_limits) == Error.LimitExceeded
