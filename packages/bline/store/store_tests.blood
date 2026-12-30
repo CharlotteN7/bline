@@ -1,0 +1,139 @@
+namespace bline.store;
+
+// CP0 compatibility probes for storage primitives: Fs, locks, stat metadata, and JSON order.
+
+@derive(Eq, Show, std.Json)
+priv struct JsonOrderProbe {
+    zeta: u64
+    alpha: str
+    flag: bool
+}
+
+test "cp0 json probe: derived encoding follows declaration order" {
+    let value = JsonOrderProbe { zeta: 7u64, alpha: "x", flag: true }
+    let encoded = std.json.encode(value)
+    assert encoded == "{\"zeta\":7,\"alpha\":\"x\",\"flag\":true}"
+    let decoded: JsonOrderProbe = std.json.decode(encoded)?
+    assert decoded == value
+}
+
+@tag("native")
+test "cp0 fs probe: memfs confirms virtual metadata has no ctime or mode" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/probe.txt", std.bytes.of_str("hello"))?
+        assert std.sys.Fs.read_text("/probe.txt")? == "hello"
+        let st = std.sys.Fs.lstat("/probe.txt")?
+        assert st.kind is .File
+        assert st.len == 5u64
+        assert st.changed.ns == 0i64
+        assert st.mode == 0u16
+        let entries = std.sys.Fs.list("/")?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "probe.txt"
+        std.sys.Fs.remove("/probe.txt")?
+        assert !std.sys.Fs.exists("/probe.txt")?
+    }
+}
+
+priv fn probe_try_lock(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let maybe = std.sys.Fs.try_lock_path(path, .Exclusive)?
+    match maybe {
+        .None => false,
+        .Some(lock) => {
+            std.sys.Fs.Lock.release(move lock)
+            true
+        }
+    }
+}
+
+priv fn lock_held_blocks_others(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = std.sys.Fs.lock_path(path, .Exclusive)?
+    defer std.sys.Fs.Lock.release(move held)
+    !probe_try_lock(path)?
+}
+
+@tag("native")
+test "cp0 fs probe: native atomic overwrite, rename, metadata, and lock" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("bline-cp0-")?
+    let root = td.path()
+    defer td.close_quiet()
+
+    let first = std.path.join(root, "probe.txt")
+    let second = std.path.join(root, "renamed.txt")
+    let body = std.bytes.of_str("hello")
+    std.sys.Fs.write_atomic(first, body.view_of())?
+    assert std.sys.Fs.read_text(first)? == "hello"
+    let st1 = std.sys.Fs.lstat(first)?
+    assert st1.kind is .File
+    assert st1.len == 5u64
+    assert st1.mode != 0u16
+    assert st1.modified.ns > 0i64
+    assert st1.changed.ns > 0i64
+    assert st1.inode != 0u64
+    assert st1.nlink >= 1u64
+
+    let replacement = std.bytes.of_str("replaced atomically")
+    std.sys.Fs.write_atomic(first, replacement.view_of())?
+    assert std.sys.Fs.read_text(first)? == "replaced atomically"
+    let st2 = std.sys.Fs.lstat(first)?
+    assert st2.len == 19u64
+    assert st2.changed.ns > 0i64
+
+    std.sys.Fs.rename(first, second)?
+    assert !std.sys.Fs.exists(first)?
+    assert std.sys.Fs.exists(second)?
+    let listed = std.sys.Fs.list(root)?
+    assert listed.len() == 1u64
+    assert listed[0u64].name == "renamed.txt"
+
+    let lock_path = std.path.join(root, "lock")
+    assert lock_held_blocks_others(lock_path)?
+    assert probe_try_lock(lock_path)?
+
+    std.sys.Fs.remove(second)?
+    assert !std.sys.Fs.exists(second)?
+    }
+}
+
+priv fn ln_probe(from: str, to: str, symbolic: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ln")
+    if symbolic {
+        std.sys.arg(mut cmd, "-s")
+    }
+    std.sys.arg(mut cmd, from)
+    std.sys.arg(mut cmd, to)
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "ln probe failed")
+    }
+}
+
+@tag("native")
+test "cp0 fs probe: symlink and hardlink metadata are distinguishable" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("bline-cp0-links-")?
+    let root = td.path()
+    defer td.close_quiet()
+
+    let target = std.path.join(root, "target.txt")
+    let hard = std.path.join(root, "hard.txt")
+    let sym = std.path.join(root, "sym.txt")
+    std.sys.Fs.write(target, std.bytes.of_str("linked"))?
+    ln_probe(target, hard, false)?
+    ln_probe(target, sym, true)?
+
+    let target_stat = std.sys.Fs.lstat(target)?
+    let hard_stat = std.sys.Fs.lstat(hard)?
+    let sym_stat = std.sys.Fs.lstat(sym)?
+    assert target_stat.nlink == 2u64
+    assert hard_stat.nlink == 2u64
+    assert std.sys.Stat.file_id(target_stat) is .Some(id_a) && std.sys.Stat.file_id(hard_stat) is .Some(id_b) && id_a == id_b
+    assert sym_stat.kind is .Symlink
+    assert std.sys.Fs.read_text(sym)? == "linked"
+    }
+}
+
+test "cp0 skeleton is ready" {
+    assert core_ready()
+}

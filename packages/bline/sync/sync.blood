@@ -1,0 +1,6 @@
+namespace bline.sync
+
+/// CP0 skeleton marker; replaced by the sync core in CP3.
+pub fn core_ready() -> bool {
+    true
+}

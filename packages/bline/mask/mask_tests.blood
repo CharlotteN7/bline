@@ -1,0 +1,22 @@
+namespace bline.mask;
+
+test "cp0 regex probe: pure matcher compile, match, find, and refusal" {
+    let matcher: regex.Matcher = regex.Matcher.compile("sk-[a-z0-9]{4,}", regex.CompileOptions {})?
+    assert matcher.matches("sk-test1234")
+    assert !matcher.matches("not a key")
+    let hay = std.bytes.of_str("key=sk-abcd1234 end")
+    let found = matcher.find_bytes_at(hay.view_of(), 0u64)
+    assert found is .Some(span) && span.lo == 4u64 && span.hi == 15u64
+    assert matcher.find_bytes_at(hay.view_of(), 0u64) is .Some(regex.Span { lo: 4u64, hi: 15u64 })
+    let refused = try {
+        let _bad = regex.Matcher.compile("(", regex.CompileOptions {})?
+        false
+    } catch {
+        regex.Refused { .. } => true,
+    }
+    assert refused
+}
+
+test "cp0 skeleton is ready" {
+    assert core_ready()
+}

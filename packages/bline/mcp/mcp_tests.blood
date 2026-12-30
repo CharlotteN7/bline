@@ -1,0 +1,51 @@
+namespace bline.mcp;
+
+// CP0 compatibility probe for the `mcp` and `mcp.stdio` packages: instructions,
+// tool annotations, catalog validation, session framing, and runner construction.
+
+priv fn probe_init() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"probe\",\"version\":\"1.0\"}}}"
+}
+
+test "cp0 mcp probe: initialize instructions and tool annotations serialize" {
+    let schema: mcp.Schema = mcp.Schema.empty_object()
+    let tool = mcp.Tool.new("status", "Read-only status probe.", schema)
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        })
+    let catalog = mcp.Catalog.new(tools: [tool])?
+    let config = mcp.Session.Config.new("bline", "0.1.0")
+    config.instructions = .Some("Use safe_read_file before editing.")
+    let session = mcp.Session.new(config, catalog)?
+
+    let init_event = session.feed(probe_init())
+    assert init_event is .None
+    let init_out = session.take_outbound()
+    assert init_out.len() == 1u64
+    let init_text = init_out[0u64].bytes.to_str()?
+    assert init_text.contains("\"instructions\":\"Use safe_read_file before editing.\"")
+
+    let ready_event = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert ready_event is .Some(.Initialized)
+
+    let list_event = session.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+    assert list_event is .None
+    let list_out = session.take_outbound()
+    assert list_out.len() == 1u64
+    let list_text = list_out[0u64].bytes.to_str()?
+    assert list_text.contains("\"name\":\"status\"")
+    assert list_text.contains("\"readOnlyHint\":true")
+    assert list_text.contains("\"destructiveHint\":false")
+    assert list_text.contains("\"idempotentHint\":true")
+    assert list_text.contains("\"openWorldHint\":false")
+
+    let runner = mcp.stdio.Runner.new()
+    assert runner.stop_reason() is .Running
+}
+
+test "cp0 skeleton is ready" {
+    assert core_ready()
+}

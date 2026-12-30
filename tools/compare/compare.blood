@@ -1,0 +1,157 @@
+namespace bline_compare;
+
+priv fn append_counts(tags: Vec<str>, counts: Vec<u64>, mut out: str) {
+    out.push("{")
+    let i = 0u64
+    while i < tags.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(tags[i])
+        out.push("\":")
+        out.push_u64(counts[i])
+        i += 1u64
+    }
+    out.push("}")
+}
+
+priv fn run_mask(input_path: str, prefix: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let text_opt: Option<str> = try {
+        let t = std.sys.Fs.read_text(input_path)?
+        .Some(t.clone())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let text = ""
+    if text_opt is .Some(t) {
+        text = t.clone()
+    } else {
+        std.sys.Stdio.eprintln("compare: cannot read input")
+        return 1u8
+    }
+    let start = std.sys.Clock.now()
+    let r = bline.mask.mask_text(text, bline.mask.Vault.empty())
+    let end = std.sys.Clock.now()
+    let mask_ns = if end >= start { end - start } else { 0u64 }
+    let rstart = std.sys.Clock.now()
+    let restored_opt: Option<str> = try {
+        let v = bline.mask.restore_text(r.masked, r.vault)?
+        .Some(v.clone())
+    } catch {
+        bline.mask.Error.InvalidLabel => .None,
+        bline.mask.Error.EmptyValue => .None,
+        bline.mask.Error.ValueTooLong => .None,
+        bline.mask.Error.UnknownToken => .None,
+        bline.mask.Error.InvalidText => .None,
+    }
+    let rend = std.sys.Clock.now()
+    let restore_ns = if rend >= rstart { rend - rstart } else { 0u64 }
+    let roundtrip = false
+    if restored_opt is .Some(v) {
+        roundtrip = v == text
+    }
+    let second = bline.mask.mask_text(r.masked, r.vault)
+    let idempotent = !second.changed && second.masked == r.masked
+
+    let masked_path = prefix.clone()
+    masked_path.push(".masked")
+    let write_ok: bool = try {
+        std.sys.Fs.write(masked_path, std.bytes.of_str(r.masked))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        std.sys.Stdio.eprintln("compare: cannot write masked output")
+        return 1u8
+    }
+
+    let scan = bline.mask.scan_text(text, bline.mask.Vault.empty())
+    let tags = Vec.new<str>()
+    tags.push("SECRET")
+    tags.push("CONN")
+    tags.push("ID")
+    tags.push("CARD")
+    tags.push("USCC")
+    tags.push("PHONE")
+    tags.push("EMAIL")
+    tags.push("IP")
+    tags.push("PERSON")
+    tags.push("PROJECT")
+    tags.push("CONTACT")
+    let tag_counts = Vec.new<u64>()
+    for tag in tags {
+        let n = 0u64
+        for f in scan.findings {
+            if f.tag == tag {
+                n += 1u64
+            }
+        }
+        tag_counts.push(n)
+    }
+    let counts = ""
+    append_counts(tags, tag_counts, mut counts)
+
+    let meta = "{\"input\":\""
+    meta.push(input_path)
+    meta.push("\",\"changed\":")
+    meta.push(if r.changed { "true" } else { "false" })
+    meta.push(",\"entries\":")
+    meta.push_u64(r.vault.entries.len())
+    meta.push(",\"tokens\":[")
+    let bi = 0u64
+    while bi < r.bindings.len() {
+        if bi > 0u64 {
+            meta.push(",")
+        }
+        meta.push("\"")
+        meta.push(r.bindings[bi].token.clone())
+        meta.push("\"")
+        bi += 1u64
+    }
+    meta.push("],\"findings\":")
+    meta.push(counts)
+    meta.push(",\"total_findings\":")
+    meta.push_u64(scan.findings.len())
+    meta.push(",\"roundtrip\":")
+    meta.push(if roundtrip { "true" } else { "false" })
+    meta.push(",\"idempotent\":")
+    meta.push(if idempotent { "true" } else { "false" })
+    meta.push(",\"mask_ns\":")
+    meta.push_u64(mask_ns)
+    meta.push(",\"restore_ns\":")
+    meta.push_u64(restore_ns)
+    meta.push(",\"masked_bytes\":")
+    meta.push_u64(r.masked.len())
+    meta.push("}\n")
+    let meta_path = prefix.clone()
+    meta_path.push(".json")
+    let meta_ok: bool = try {
+        std.sys.Fs.write(meta_path, std.bytes.of_str(meta))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !meta_ok {
+        std.sys.Stdio.eprintln("compare: cannot write metadata")
+        return 1u8
+    }
+    0u8
+}
+
+/// Entry point: `bline_compare mask <input> <output-prefix>`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: bline_compare mask <input> <output-prefix>")
+        return 2u8
+    }
+    if args[0u64] == "mask" {
+        return run_mask(args[1u64].clone(), args[2u64].clone())
+    }
+    std.sys.Stdio.eprintln("compare: unknown subcommand")
+    2u8
+}
+

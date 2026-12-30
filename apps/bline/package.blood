@@ -1,0 +1,14 @@
+/// Operator provisioning CLI and MCP launcher for bline. Contains no agent content operations.
+Package {
+    name: "bline"
+    entry: "bline.main"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "bline.store", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "bline.engine", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "bline.mcp", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio, .Scheduler]
+}

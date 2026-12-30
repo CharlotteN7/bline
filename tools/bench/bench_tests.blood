@@ -1,0 +1,42 @@
+namespace bline_bench;
+
+// CP0 compatibility probe for the process, environment, filesystem, and clock
+// facilities the git-parity benchmark harness needs.
+
+@tag("native")
+test "cp0 bench probe: process capture with cwd and env, plus clocks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-bench-cp0-")?
+        let root = td.path()
+        defer td.close_quiet()
+
+        let git_cmd = std.sys.command("git")
+        std.sys.arg(mut git_cmd, "--version")
+        git_cmd.cwd = root.clone()
+        let git_out = std.sys.Process.run(git_cmd)?
+        assert git_out.status == (std.sys.Exit.Code { code: 0u8 })
+        assert git_out.stdout.contains("git version")
+
+        let env_cmd = std.sys.command("/usr/bin/env")
+        env_cmd.cwd = root.clone()
+        let entries: Vec<str> = Vec.new()
+        entries.push("BLINE_PROBE=ok")
+        entries.push("PATH=/usr/bin:/bin")
+        env_cmd.env = .Some(entries)
+        let env_out = std.sys.Process.run(env_cmd)?
+        assert env_out.status == (std.sys.Exit.Code { code: 0u8 })
+        assert env_out.stdout.contains("BLINE_PROBE=ok")
+        assert !env_out.stdout.contains("BLINE_PROBE=missing")
+
+        let mono_before = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall()
+        let mono_after = std.sys.Clock.now()
+        assert mono_after >= mono_before
+        assert wall.ns > 0i64
+    }
+}
+
+test "cp0 bench dependencies are ready" {
+    assert bline.engine.core_ready()
+    assert bline.mcp.core_ready()
+}

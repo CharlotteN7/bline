@@ -1,0 +1,6 @@
+/// Tested documentation examples for bline.
+Package {
+    name: "docs"
+    caps: []
+    test_caps: [.Scheduler]
+}

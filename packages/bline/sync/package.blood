@@ -1,0 +1,12 @@
+/// Pure sync bundle encoding, closure selection, verification pipeline, and three-way merge core.
+Package {
+    name: "bline.sync"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bline.snapshot", caps: [] }
+        Dep { name: "bline.identity", caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Scheduler]
+}

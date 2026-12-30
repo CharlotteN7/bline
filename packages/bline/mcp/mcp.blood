@@ -1,0 +1,6 @@
+namespace bline.mcp
+
+/// CP0 skeleton marker; replaced by the MCP adapter in CP5.
+pub fn core_ready() -> bool {
+    true
+}

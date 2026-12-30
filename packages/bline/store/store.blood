@@ -1,0 +1,6 @@
+namespace bline.store
+
+/// CP0 skeleton marker; replaced by the durable store in CP4.
+pub fn core_ready() -> bool {
+    true
+}

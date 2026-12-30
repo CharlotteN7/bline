@@ -1,0 +1,524 @@
+namespace bline.mask;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn safe_restore(text: str, vault: Vault) -> str {
+    let result = try {
+        let value = restore_text(text, vault)?
+        value.clone()
+    } catch {
+        Error.InvalidLabel => "<restore-error>",
+        Error.EmptyValue => "<restore-error>",
+        Error.ValueTooLong => "<restore-error>",
+        Error.UnknownToken => "<restore-error>",
+        Error.InvalidText => "<restore-error>",
+    }
+    return result
+}
+
+priv fn restore_fails_unknown(text: str, vault: Vault) -> bool {
+    let result = try {
+        let _value = restore_text(text, vault)?
+        false
+    } catch {
+        Error.UnknownToken => true,
+        Error.InvalidLabel => false,
+        Error.EmptyValue => false,
+        Error.ValueTooLong => false,
+        Error.InvalidText => false,
+    }
+    return result
+}
+
+priv fn reg_error(vault: Vault, label: str, value: str) -> Error {
+    let result = try {
+        let _next = register_custom(vault, label, value)?
+        Error.InvalidText
+    } catch {
+        Error.InvalidLabel => Error.InvalidLabel,
+        Error.EmptyValue => Error.EmptyValue,
+        Error.ValueTooLong => Error.ValueTooLong,
+        Error.UnknownToken => Error.UnknownToken,
+        Error.InvalidText => Error.InvalidText,
+    }
+    return result
+}
+
+priv fn safe_register_custom(vault: Vault, label: str, value: str) -> Vault {
+    let result = try {
+        let next = register_custom(vault, label, value)?
+        next.clone()
+    } catch {
+        Error.InvalidLabel => vault.clone(),
+        Error.EmptyValue => vault.clone(),
+        Error.ValueTooLong => vault.clone(),
+        Error.UnknownToken => vault.clone(),
+        Error.InvalidText => vault.clone(),
+    }
+    return result
+}
+
+priv fn gen_secret(a: u64) -> str {
+    let s = "sk-gen"
+    s.push("-")
+    s.push_u64(a)
+    s.push("abcdefghijklmnop")
+    return s
+}
+
+priv fn gen_email(a: u64) -> str {
+    let s = "user"
+    s.push_u64(a % 100000u64)
+    s.push("@example.com")
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// Token allocation and vault behaviour
+// ---------------------------------------------------------------------------
+
+test "cp1 masking: same value reuses token and new values get monotonic indices" {
+    let k1 = "sk-abcdefghijklmnop1234"
+    let k2 = "sk-zzzzzzzzzzzzzzzz9999"
+    let text = "first "
+    text.push(k1)
+    text.push(" again ")
+    text.push(k1)
+    let r1 = mask_text(text, Vault.empty())
+    assert r1.changed
+    assert r1.masked == "first [SECRET_1] again [SECRET_1]"
+    assert r1.vault.entries.len() == 1u64
+    assert r1.bindings.len() == 1u64
+    assert r1.bindings[0u64].token == "[SECRET_1]"
+    assert r1.bindings[0u64].tag == "SECRET"
+    assert r1.bindings[0u64].index == 1u64
+
+    let text2 = "old "
+    text2.push(k1)
+    text2.push(" new ")
+    text2.push(k2)
+    let r2 = mask_text(text2, r1.vault.clone())
+    assert r2.masked == "old [SECRET_1] new [SECRET_2]"
+    assert r2.vault.entries.len() == 2u64
+    assert r2.changed
+
+    let text3 = "fresh "
+    text3.push(k1)
+    let r3 = mask_text(text3, r2.vault.clone())
+    assert r3.masked == "fresh [SECRET_1]"
+    assert r3.vault.entries.len() == 2u64
+}
+
+test "cp1 masking: tags allocate independent indices and clean calls do not consume indices" {
+    let v0 = Vault.empty()
+    let clean = mask_text("nothing to see here at v1.2.3.4 and 12:34:56", v0)
+    assert !clean.changed
+    assert clean.vault.entries.len() == 0u64
+
+    let email = mask_text("mail bob@example.com", clean.vault)
+    assert email.masked == "mail [EMAIL_1]"
+    let secret = "sk-abcdefghijklmnop1234"
+    let r = mask_text(secret, email.vault)
+    assert r.masked == "[SECRET_1]"
+    assert r.vault.entries.len() == 2u64
+
+    let scan = scan_text("other sk-zzzzzzzzzzzzzzzz9999 and alice@example.com", r.vault.clone())
+    assert scan.hit
+    assert r.vault.entries.len() == 2u64
+    let rf = mask_text("other sk-zzzzzzzzzzzzzzzz9999", r.vault)
+    assert rf.masked == "other [SECRET_2]"
+}
+
+test "cp1 custom terms: registration validation, reuse, and highest-priority overlap" {
+    let v0 = Vault.empty()
+    let v1 = register_custom(v0, "PERSON", "Alice Example")?
+    assert v1.entries.len() == 1u64
+    let v1b = register_custom(v1, "PERSON", "Alice Example")?
+    assert v1b.entries.len() == 1u64
+    let r1 = mask_text("Reach Alice Example at bob@example.com", v1b)
+    assert r1.masked == "Reach [PERSON_1] at [EMAIL_1]"
+    let r2 = mask_text("Alice Example again", r1.vault.clone())
+    assert r2.masked == "[PERSON_1] again"
+    assert r2.changed
+
+    let vc = register_custom(Vault.empty(), "CONTACT", "Alice Example <alice@example.com>")?
+    let rc = mask_text("Reach Alice Example <alice@example.com> now", vc)
+    assert rc.masked == "Reach [CONTACT_1] now"
+    assert rc.vault.entries.len() == 1u64
+    assert safe_restore(rc.masked, rc.vault) == "Reach Alice Example <alice@example.com> now"
+
+    let vw = mask_with_terms("Alice Example", Vault.empty(), [CustomTerm { label: "PERSON", value: "Alice Example" }])?
+    assert vw.masked == "[PERSON_1]"
+    assert vw.vault.entries.len() == 1u64
+    let reuse = mask_text("Alice Example", vw.vault)
+    assert reuse.masked == "[PERSON_1]"
+    assert reuse.vault.entries.len() == 1u64
+}
+
+test "cp1 custom terms: invalid labels and values fail closed and leave vault unchanged" {
+    let v = Vault.empty()
+    assert reg_error(v, "SECRET", "x") == Error.InvalidLabel
+    assert reg_error(v, "CONN", "x") == Error.InvalidLabel
+    assert reg_error(v, "person", "x") == Error.InvalidLabel
+    assert reg_error(v, "1PERSON", "x") == Error.InvalidLabel
+    assert reg_error(v, "PER SON", "x") == Error.InvalidLabel
+    assert reg_error(v, "PERSON_1", "x") == Error.InvalidLabel
+    assert reg_error(v, "P", "") == Error.EmptyValue
+    let big = ""
+    let i = 0u64
+    while i < CUSTOM_VALUE_MAX_BYTES + 1u64 {
+        big.push("a")
+        i += 1u64
+    }
+    assert reg_error(v, "PERSON", big) == Error.ValueTooLong
+    assert v.entries.len() == 0u64
+    assert valid_custom_label("PERSON")
+    assert valid_custom_label("A")
+    assert valid_custom_label("A1B2C3")
+    assert valid_custom_label("ABCDEFGHIJKLMNOP")
+    assert !valid_custom_label("ABCDEFGHIJKLMNOPQ")
+    assert is_builtin_tag("SECRET")
+    assert !is_builtin_tag("PERSON")
+}
+
+test "cp1 custom terms: invalid term inside mask_with_terms reports error without vault mutation" {
+    let v = safe_register_custom(Vault.empty(), "PROJECT", "Bloodline")
+    let result = try {
+        let _r = mask_with_terms("Bloodline lower", v, [
+            CustomTerm { label: "PERSON", value: "Alice Example" },
+            CustomTerm { label: "bad", value: "x" },
+        ])?
+        false
+    } catch {
+        Error.InvalidLabel => true,
+        Error.EmptyValue => false,
+        Error.ValueTooLong => false,
+        Error.UnknownToken => false,
+        Error.InvalidText => false,
+    }
+    assert result
+    assert v.entries.len() == 1u64
+    let ok = mask_with_terms("Bloodline Alice Example", v, [
+        CustomTerm { label: "PERSON", value: "Alice Example" },
+    ])?
+    assert ok.masked == "[PROJECT_1] [PERSON_1]"
+    assert ok.vault.entries.len() == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Restore and escaping
+// ---------------------------------------------------------------------------
+
+test "cp1 restore: casing and delimiter variants resolve" {
+    let secret = "sk-abcdefghijklmnop1234"
+    let r = mask_text(secret, Vault.empty())
+    let input = "[secret_1] {{SECRET_1}} <SECRET_1> {{ SECRET_1 }} < SECRET_1 > {{secret_1}}"
+    let expected = ""
+    let i = 0u64
+    while i < 6u64 {
+        if i > 0u64 {
+            expected.push(" ")
+        }
+        expected.push(secret)
+        i += 1u64
+    }
+    assert restore_text(input, r.vault.clone())? == expected
+    assert restore_text("[SECRET_1]", r.vault)? == secret
+}
+
+test "cp1 restore: unknown tokens fail and escaped literals survive" {
+    let r = mask_text("sk-abcdefghijklmnop1234", Vault.empty())
+    assert restore_fails_unknown("before [SECRET_999] after", r.vault.clone())
+    assert restore_fails_unknown("before {{SECRET_999}} after", r.vault.clone())
+    assert restore_fails_unknown("before <secret_999> after", r.vault.clone())
+    assert restore_text("literal \\[SECRET_999]", r.vault.clone())? == "literal [SECRET_999]"
+    assert restore_text("two \\\\[SECRET_1]", r.vault.clone())? == "two \\[SECRET_1]"
+    assert restore_text("escaped \\[SECRET_1]", r.vault)? == "escaped [SECRET_1]"
+}
+
+test "cp1 literal tokens: escaping, allocator avoidance, and exact round-trip" {
+    let k1 = "sk-abcdefghijklmnop1234"
+    let input = "literal [SECRET_1] then "
+    input.push(k1)
+    let r = mask_text(input, Vault.empty())
+    assert r.masked == "literal \\[SECRET_1] then [SECRET_2]"
+    assert r.vault.entries.len() == 1u64
+    assert r.vault.entries[0u64].index == 2u64
+    assert restore_text(r.masked, r.vault.clone())? == input
+    let again = mask_text(r.masked, r.vault)
+    assert !again.changed
+    assert again.masked == r.masked
+
+    let bound = mask_text(k1, Vault.empty())
+    let input2 = "raw "
+    input2.push(k1)
+    input2.push(" literal [SECRET_1] bs \\[SECRET_1] dbl \\\\[SECRET_1]")
+    let r2 = mask_text(input2, bound.vault.clone())
+    assert r2.vault.entries.len() == 1u64
+    assert r2.masked.contains("raw [SECRET_1]")
+    assert safe_restore(r2.masked, r2.vault.clone()) == input2
+    let again2 = mask_text(r2.masked, r2.vault)
+    assert !again2.changed
+    assert again2.masked == r2.masked
+
+    let input3 = "new [SECRET_1] and "
+    let k2 = "sk-zzzzzzzzzzzzzzzz9999"
+    input3.push(k2)
+    let r3 = mask_text(input3, Vault.empty())
+    assert r3.masked == "new \\[SECRET_1] and [SECRET_2]"
+    assert restore_text(r3.masked, r3.vault)? == input3
+}
+
+test "cp1 masking: idempotent and raw matched values are absent" {
+    let token = "Bearer abcdef1234567890"
+    let text = "Authorization: "
+    text.push(token)
+    text.push(" card 4111111111111111 mail bob@example.com")
+    let r = mask_text(text, Vault.empty())
+    assert r.masked == "Authorization: Bearer [SECRET_1] card [CARD_1] mail [EMAIL_1]"
+    assert !r.masked.contains("abcdef1234567890")
+    assert !r.masked.contains("4111111111111111")
+    assert !r.masked.contains("bob@example.com")
+    assert safe_restore(r.masked, r.vault.clone()) == text
+    let second = mask_text(r.masked, r.vault)
+    assert second.masked == r.masked
+    assert !second.changed
+    assert second.vault.entries.len() == r.vault.entries.len()
+}
+
+// ---------------------------------------------------------------------------
+// Detectors and validators
+// ---------------------------------------------------------------------------
+
+test "cp1 detectors: connection strings mask whole URL and win over embedded spans" {
+    let r = mask_text("db postgresql://user:pass@db.example.com:5432/prod ok", Vault.empty())
+    assert r.masked == "db [CONN_1] ok"
+    assert r.vault.entries[0u64].tag == "CONN"
+    let r2 = mask_text("mysql://u:p@h/d mongodb+srv://u:p@c/db redis://:pw@host:6379/0", Vault.empty())
+    assert r2.masked == "[CONN_1] [CONN_2] [CONN_3]"
+    let plain = mask_text("https://example.com/path and postgresql://host/db", Vault.empty())
+    assert !plain.changed
+}
+
+test "cp1 detectors: provider tokens, PEM, JWT, Bearer, and .env assignments are SECRET" {
+    let r = mask_text("ghp_abcdefghijklmnopqrstuvwxyz1234567890", Vault.empty())
+    assert r.masked == "[SECRET_1]"
+    let r2 = mask_text("AKIAIOSFODNN7EXAMPLE", Vault.empty())
+    assert r2.masked == "[SECRET_1]"
+    let r3 = mask_text("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", Vault.empty())
+    assert r3.masked == "[SECRET_1]"
+    let r4 = mask_text("Authorization: Bearer abcdef1234567890", Vault.empty())
+    assert r4.masked == "Authorization: Bearer [SECRET_1]"
+    let r5 = mask_text("DB_PASSWORD=\"hunter2-secret-value\"\nPATH=/usr/bin", Vault.empty())
+    assert r5.masked == "DB_PASSWORD=\"[SECRET_1]\"\nPATH=/usr/bin"
+    let r6 = mask_text("export OPENAI_API_KEY=sk-abcdefghijklmnop1234", Vault.empty())
+    assert r6.masked == "export OPENAI_API_KEY=[SECRET_1]"
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n-----END RSA PRIVATE KEY-----"
+    let r7 = mask_text(pem, Vault.empty())
+    assert r7.masked == "[SECRET_1]"
+    assert safe_restore(r7.masked, r7.vault) == pem
+    let r8 = mask_text("TOKENIZER=plain\nAPP_TOKEN=plain-value", Vault.empty())
+    assert r8.masked == "TOKENIZER=plain\nAPP_TOKEN=[SECRET_1]"
+    let r9 = mask_text("short sk-short stays", Vault.empty())
+    assert !r9.changed
+}
+
+test "cp1 detectors: validated identifiers and PII" {
+    let card = mask_text("card 4111 1111 1111 1111 ok", Vault.empty())
+    assert card.masked == "card [CARD_1] ok"
+    let bad_card = mask_text("card 4111111111111112", Vault.empty())
+    assert !bad_card.changed
+
+    let cn = mask_text("id 11010519491231002X ok", Vault.empty())
+    assert cn.masked == "id [ID_1] ok"
+    let bad_cn = mask_text("id 110105194912310021", Vault.empty())
+    assert !bad_cn.changed
+
+    let ssn = mask_text("ssn 123-45-6789", Vault.empty())
+    assert ssn.masked == "ssn [ID_1]"
+    let bad_ssn = mask_text("ssn 000-45-6789", Vault.empty())
+    assert !bad_ssn.changed
+
+    let uscc = mask_text("code 91350100M000100Y43", Vault.empty())
+    assert uscc.masked == "code [USCC_1]"
+    let bad_uscc = mask_text("code 91310000631110333A", Vault.empty())
+    assert !bad_uscc.changed
+
+    let email = mask_text("mail bob@example.com", Vault.empty())
+    assert email.masked == "mail [EMAIL_1]"
+    let bad_email = mask_text("mail bob@example and bob@-bad.com", Vault.empty())
+    assert !bad_email.changed
+
+    let phone = mask_text("call +86 13800138000 or +14155552671", Vault.empty())
+    assert phone.masked == "call [PHONE_1] or [PHONE_2]"
+}
+
+test "cp1 detectors: strict IP validation excludes versions and clock times" {
+    let none = mask_text("version v1.2.3.4 time 12:34:56 host 999.1.1.1 bad 01.2.3.4", Vault.empty())
+    assert !none.changed
+    assert none.vault.entries.len() == 0u64
+
+    let v4 = mask_text("ip 192.168.1.10 end", Vault.empty())
+    assert v4.masked == "ip [IP_1] end"
+    let v4b = mask_text("ip 0.0.0.0 and 255.255.255.255", Vault.empty())
+    assert v4b.masked == "ip [IP_1] and [IP_2]"
+
+    let v6a = mask_text("ip ::1 end", Vault.empty())
+    assert v6a.masked == "ip [IP_1] end"
+    let v6b = mask_text("ip fe80::1 end", Vault.empty())
+    assert v6b.masked == "ip [IP_1] end"
+    let v6c = mask_text("ip 2001:db8::1 end", Vault.empty())
+    assert v6c.masked == "ip [IP_1] end"
+    let v6d = mask_text("ip 2001:0db8:85a3:0000:0000:8a2e:0370:7334 end", Vault.empty())
+    assert v6d.masked == "ip [IP_1] end"
+    let bad6 = mask_text("bad 2001:db8:::1 and gg::1 and 2001:db8:1:2:3:4:5:6:7", Vault.empty())
+    assert !bad6.changed
+}
+
+test "cp1 priority: connection string beats embedded email/secret candidates" {
+    let r = mask_text("postgresql://user:s3cr3tPass@db.example.com:5432/prod", Vault.empty())
+    assert r.masked == "[CONN_1]"
+    assert r.vault.entries.len() == 1u64
+    assert r.vault.entries[0u64].tag == "CONN"
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------
+
+test "cp1 scanning: findings carry line, column, tag, and redacted preview without mutating vault" {
+    let text = "line one\napi key sk-abcdefghijklmnop1234 here\nmail bob@example.com\n"
+    let scan = scan_text(text, Vault.empty())
+    assert scan.hit
+    assert scan.findings.len() == 2u64
+    let f0 = scan.findings[0u64]
+    assert f0.tag == "SECRET"
+    assert f0.line == 2u64
+    assert f0.column == 9u64
+    assert f0.preview == "sk****34"
+    assert !f0.preview.contains("abcdefghijklmnop")
+    let f1 = scan.findings[1u64]
+    assert f1.tag == "EMAIL"
+    assert f1.line == 3u64
+    assert f1.column == 6u64
+    assert f1.preview == "bo****om"
+    assert f1.preview != "bob@example.com"
+
+    let clean = scan_text("just some ordinary prose\n", Vault.empty())
+    assert !clean.hit
+    assert clean.findings.len() == 0u64
+
+    let v = register_custom(Vault.empty(), "PERSON", "Alice Example")?
+    let scan_custom = scan_text("hello Alice Example", v)
+    assert scan_custom.hit
+    assert scan_custom.findings.len() == 1u64
+    assert scan_custom.findings[0u64].tag == "PERSON"
+    assert scan_custom.findings[0u64].preview == "Al****le"
+}
+
+test "cp1 scanning: scan does not add vault entries and is deterministic" {
+    let v0 = mask_text("x sk-abcdefghijklmnop1234", Vault.empty())
+    let before = v0.vault.entries.len()
+    let a = scan_text("new sk-zzzzzzzzzzzzzzzz9999 mail a@b.co 4111111111111111", v0.vault.clone())
+    let b = scan_text("new sk-zzzzzzzzzzzzzzzz9999 mail a@b.co 4111111111111111", v0.vault)
+    assert a.hit && b.hit
+    assert a.findings.len() == 3u64
+    assert a.findings[0u64].tag == "SECRET"
+    assert a.findings[1u64].tag == "EMAIL"
+    assert a.findings[2u64].tag == "CARD"
+    assert before == 1u64
+    assert a.findings[0u64].preview == b.findings[0u64].preview
+    assert a.findings[0u64].line == b.findings[0u64].line
+    assert a.findings[0u64].column == b.findings[0u64].column
+}
+
+test "cp1 formal: token-only input ambiguity is explicit (F1)" {
+    let bound = mask_text("sk-abcdefghijklmnop1234", Vault.empty())
+    let literal_only = "[SECRET_1]"
+    let masked = mask_text(literal_only, bound.vault.clone())
+    assert !masked.changed
+    assert masked.masked == literal_only
+    let restored = restore_text(masked.masked, bound.vault)?
+    assert restored == "sk-abcdefghijklmnop1234"
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+test "cp1 property: mask/restore round-trip, idempotence, and raw absence over generated inputs" {
+    verify.property(seed: 0x5eed1234u64, trials: 250u64) { mut t =>
+        let a = t.draw<u64>()
+        let kind = a % 7u64
+        let secret = gen_secret(t.draw<u64>())
+        let email = gen_email(t.draw<u64>())
+        let text = ""
+        let vault = Vault.empty()
+        let check_secret = false
+        let check_email = false
+        if kind == 0u64 {
+            text.push("first ")
+            text.push(secret)
+            text.push(" mail ")
+            text.push(email)
+            check_secret = true
+            check_email = true
+        } else if kind == 1u64 {
+            text.push("lit [SECRET_1] raw ")
+            text.push(secret)
+            check_secret = true
+        } else if kind == 2u64 {
+            text.push("dsn postgresql://user:pass@db.example.com:5432/prod key ")
+            text.push(secret)
+            check_secret = true
+        } else if kind == 3u64 {
+            text.push("DB_PASSWORD=hunter2-secret-value\nPATH=/usr/bin and ")
+            text.push(secret)
+            check_secret = true
+        } else if kind == 4u64 {
+            vault = safe_register_custom(Vault.empty(), "PERSON", "Alice Example")
+            vault = safe_register_custom(vault, "CONTACT", "Alice Example <alice@example.com>")
+            text.push("custom Alice Example and contact Alice Example <alice@example.com> ok")
+        } else if kind == 5u64 {
+            text.push("no secrets here: v1.2.3.4 12:34:56 4111111111111112")
+        } else {
+            text.push("mix 11010519491231002X 91350100M000100Y43 4111111111111111 +14155552671 ::1 ")
+            text.push(secret)
+            check_secret = true
+        }
+        let r = mask_text(text, vault.clone())
+        let restored = safe_restore(r.masked, r.vault)
+        assert restored == text
+        let second = mask_text(r.masked, r.vault.clone())
+        assert second.masked == r.masked
+        assert !second.changed
+        assert second.vault.entries.len() == r.vault.entries.len()
+        if check_secret {
+            assert !r.masked.contains(secret)
+        }
+        if check_email {
+            assert !r.masked.contains(email)
+        }
+        if kind == 4u64 {
+            assert !r.masked.contains("Alice Example")
+            assert r.masked == "custom [PERSON_1] and contact [CONTACT_1] ok"
+        }
+        let i = 0u64
+        while i < r.vault.entries.len() {
+            let e = r.vault.entries[i].clone()
+            let rendered = render_token(e.tag.clone(), e.index)
+            let looked = Vault.token_for(r.vault, e.tag, e.value)
+            assert looked is .Some(tok) && tok == rendered
+            let j = i + 1u64
+            while j < r.vault.entries.len() {
+                let f = r.vault.entries[j].clone()
+                assert !(e.tag == f.tag && e.index == f.index)
+                j += 1u64
+            }
+            i += 1u64
+        }
+        true
+    }
+}

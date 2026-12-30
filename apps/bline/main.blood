@@ -1,0 +1,6 @@
+namespace bline
+
+/// CP0 operator CLI skeleton; provisioning commands arrive in CP5.
+pub fn main() -> u8 {
+    0u8
+}

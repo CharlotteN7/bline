@@ -1,0 +1,152 @@
+namespace bline.identity;
+
+// CP0 compatibility probes for the unaudited primitives bline signs and seals with.
+// These are API and deterministic-vector probes, not a security audit.
+
+priv fn hex32(hex: str) -> [u8; 32] fails { std.Malformed } {
+    let decoded = std.enc.hex_decode_vec(hex)?
+    assert decoded.len() == 32u64
+    let out: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..32u64 {
+        out[i] = decoded[i]
+    }
+    out
+}
+
+priv fn hex12(hex: str) -> [u8; 12] fails { std.Malformed } {
+    let decoded = std.enc.hex_decode_vec(hex)?
+    assert decoded.len() == 12u64
+    let out: [u8; 12] = [0u8; 12]
+    for i: u64 in 0u64..12u64 {
+        out[i] = decoded[i]
+    }
+    out
+}
+
+priv fn fixed_seed() -> [u8; 32] {
+    let seed: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..32u64 {
+        seed[i] = (i + 7u64).to_u8()
+    }
+    seed
+}
+
+priv fn probe_keygen_ok() -> bool needs { std.sys.Random } {
+    try {
+        let key = std.crypto.Secret.ed25519_keygen()?
+        let public_key = std.crypto.Secret.ed25519_public(key)
+        std.crypto.Secret.wipe(key)
+        public_key.len() == 32u64
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+test "cp0 crypto probe: blake3 and sha256 known vectors" {
+    let empty = std.hash.blake3([])
+    assert std.enc.hex_32(empty) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    let abc = std.bytes.of_str("abc")
+    assert std.enc.hex_32(std.hash.blake3(abc.view_of())) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    let digest = std.crypto.sha256(abc.view_of())
+    assert std.enc.hex_32(digest) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let h = std.hash.Blake3.new()
+    h.update(abc.view_of())
+    assert std.enc.hex_32(h.finish()) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+}
+
+test "cp0 crypto probe: ed25519 RFC 8032 vector and tamper rejection" {
+    let seed = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let public_key = std.crypto.ed25519_public(seed)
+    assert std.enc.hex_32(public_key) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let signature = std.crypto.ed25519_sign_bytes(seed, [])
+    let signature_bytes = signature[0u64..64u64]
+    assert std.enc.hex_str(signature_bytes) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    assert std.crypto.ed25519_verify_bytes(public_key, [], signature_bytes) is .Valid
+    let tampered = signature
+    tampered[0u64] = tampered[0u64] ^ 1u8
+    assert std.crypto.ed25519_verify_bytes(public_key, [], tampered[0u64..64u64]) is .Invalid
+    let message = std.bytes.of_str("bline")
+    assert std.crypto.ed25519_verify_bytes(public_key, message.view_of(), signature_bytes) is .Invalid
+}
+
+test "cp0 crypto probe: x25519 RFC 7748 shared secret" {
+    let alice_private = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    let bob_private = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+    let alice_public = std.crypto.x25519_public(alice_private)
+    let bob_public = std.crypto.x25519_public(bob_private)
+    assert std.enc.hex_32(alice_public) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    assert std.enc.hex_32(bob_public) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    let shared_a = std.crypto.x25519_shared(alice_private, bob_public)?
+    let shared_b = std.crypto.x25519_shared(bob_private, alice_public)?
+    assert std.enc.hex_32(shared_a) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert shared_a == shared_b
+}
+
+test "cp0 crypto probe: hkdf-sha256 RFC 5869 case 1" {
+    let ikm: Vec<u8> = Vec.with_capacity(22u64)
+    for _ in 0u64..22u64 {
+        ikm.push(0x0bu8)
+    }
+    let salt = std.enc.hex_decode_vec("000102030405060708090a0b0c")?
+    let info = std.enc.hex_decode_vec("f0f1f2f3f4f5f6f7f8f9")?
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), ikm.view_of())
+    assert std.enc.hex_32(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    let okm = std.crypto.hkdf_sha256_expand(prk[0u64..32u64], info.view_of(), 42u64)?
+    assert std.enc.hex_str(okm.view_of()) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+}
+
+test "cp0 crypto probe: chacha20-poly1305 seal/open and aad rejection" {
+    let key = hex32("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    let nonce = hex12("070000004041424344454647")?
+    let aad = std.bytes.of_str("bline-aad")
+    let plain = std.bytes.of_str("bline cp0 sealed payload")
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad.view_of(), plain.view_of(), mut sealed)?
+    assert sealed.len() == plain.len() + 16u64
+    let opened = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce, aad.view_of(), sealed.view_of(), mut opened)?
+    assert opened.to_str()? == "bline cp0 sealed payload"
+    let sealed_twice = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad.view_of(), plain.view_of(), mut sealed_twice)?
+    assert sealed_twice.view_of() == sealed.view_of()
+    let wrong_aad = std.bytes.of_str("other-aad")
+    let opened_bad = std.bytes.Bytes.new()
+    let accepted = try {
+        std.crypto.chacha20_poly1305_open(key, nonce, wrong_aad.view_of(), sealed.view_of(), mut opened_bad)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => false,
+        std.crypto.AeadOpenError.InputTooLong => false,
+    }
+    assert !accepted
+}
+
+test "cp0 crypto probe: deterministic random, Secret sign, and wipe" {
+    provide { std.sys.Random.Fixed } {
+        let first = std.sys.Random.bytes(32u64)?
+        let second = std.sys.Random.bytes(32u64)?
+        assert first.len() == 32u64
+        assert first.view_of() == second.view_of()
+        assert probe_keygen_ok()
+
+        let seed = fixed_seed()
+        let expected_public = std.crypto.ed25519_public(seed)
+        let secret = std.crypto.Secret.new(seed)
+        let public_key = std.crypto.Secret.ed25519_public(secret)
+        std.crypto.Secret.wipe(secret)
+        assert public_key == expected_public
+
+        let signer = std.crypto.Secret.new(seed)
+        let message = std.bytes.of_str("bline secret probe")
+        let signature = std.crypto.Secret.ed25519_sign_bytes(signer, message.view_of())
+        std.crypto.Secret.wipe(signer)
+        assert std.crypto.ed25519_verify_bytes(expected_public, message.view_of(), signature[0u64..64u64]) is .Valid
+
+        let disposable = std.crypto.Secret.new(seed)
+        std.crypto.Secret.wipe(disposable)
+    }
+}
+
+test "cp0 skeleton is ready" {
+    assert core_ready()
+}

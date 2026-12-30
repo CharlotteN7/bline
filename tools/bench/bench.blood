@@ -1,0 +1,10 @@
+namespace bline_bench
+
+/// CP0 benchmark harness skeleton; full git-parity harness arrives in CP6.
+pub fn main() -> u8 {
+    if bline.engine.core_ready() && bline.mcp.core_ready() {
+        0u8
+    } else {
+        1u8
+    }
+}

@@ -1,0 +1,6 @@
+namespace bline.engine
+
+/// CP0 skeleton marker; replaced by the workspace engine in CP4.
+pub fn core_ready() -> bool {
+    true
+}

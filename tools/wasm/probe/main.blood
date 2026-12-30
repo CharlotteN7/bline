@@ -1,0 +1,11 @@
+namespace bline_wasm_probe
+
+/// Returns 0 when every pure core reports ready, 1 otherwise.
+pub fn main() -> u8 {
+    if bline.mask.core_ready() && bline.snapshot.core_ready() &&
+        bline.identity.core_ready() && bline.sync.core_ready() {
+        0u8
+    } else {
+        1u8
+    }
+}

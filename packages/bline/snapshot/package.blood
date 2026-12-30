@@ -1,0 +1,8 @@
+/// Pure content-addressed snapshot, manifest, checkpoint graph, and merge planning core.
+Package {
+    name: "bline.snapshot"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Scheduler]
+}

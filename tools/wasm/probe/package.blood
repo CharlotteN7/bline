@@ -1,0 +1,12 @@
+/// Pure wasm32-wasi compile probe exercising the pure bline cores.
+Package {
+    name: "bline_wasm_probe"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bline.mask", caps: [] }
+        Dep { name: "bline.snapshot", caps: [] }
+        Dep { name: "bline.identity", caps: [] }
+        Dep { name: "bline.sync", caps: [] }
+    ]
+}

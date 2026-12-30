@@ -1,0 +1,13 @@
+/// Pure-Blood git-parity benchmark harness for bline (design D11).
+Package {
+    name: "bline_bench"
+    entry: "bline_bench.main"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "bline.engine", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "bline.mcp", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Scheduler]
+}

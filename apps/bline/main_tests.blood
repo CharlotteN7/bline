@@ -1,0 +1,7 @@
+namespace bline
+
+test "cp0 cli skeleton loads" {
+    assert bline.store.core_ready()
+    assert bline.engine.core_ready()
+    assert bline.mcp.core_ready()
+}

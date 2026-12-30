@@ -1,0 +1,6 @@
+namespace bline.snapshot
+
+/// CP0 skeleton marker; replaced by the snapshot core in CP2.
+pub fn core_ready() -> bool {
+    true
+}

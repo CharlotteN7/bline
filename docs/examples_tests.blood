@@ -1,0 +1,10 @@
+namespace docs
+
+/// CP0 skeleton example; real documented snippets arrive with each capability.
+pub fn project_name() -> str {
+    "bline"
+}
+
+test "project name is stable" {
+    assert project_name() == "bline"
+}

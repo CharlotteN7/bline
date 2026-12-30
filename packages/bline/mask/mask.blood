@@ -1,0 +1,1898 @@
+// bline.mask — pure secret masking, deterministic tokens, tolerant restore, and redacted scanning.
+//
+// No host effects: this package has caps: []. The engine persists the `Vault` value and
+// supplies it on each call. Raw matched values never leave this package except as local
+// `restore_text` output; agents only receive masked text, tokens, and redacted previews.
+
+namespace bline.mask
+
+@derive(std.Eq, std.Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TokenRef {
+    pub tag: str,
+    pub index: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CustomTerm {
+    pub label: str,
+    pub value: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct VaultEntry {
+    pub tag: str,
+    pub index: u64,
+    pub value: str,
+    pub custom: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Vault {
+    pub version: u64,
+    pub entries: Vec<VaultEntry>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TokenBinding {
+    pub token: str,
+    pub tag: str,
+    pub index: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MaskResult {
+    pub masked: str,
+    pub vault: Vault,
+    pub bindings: Vec<TokenBinding>,
+    pub changed: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Finding {
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+    pub column: u64,
+    pub tag: str,
+    pub preview: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScanResult {
+    pub findings: Vec<Finding>,
+    pub hit: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    InvalidLabel,
+    EmptyValue,
+    ValueTooLong,
+    UnknownToken,
+    InvalidText,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Candidate {
+    start: u64,
+    end: u64,
+    tag: str,
+    rank: u64,
+    ord: u64,
+    custom_idx: u64,
+}
+
+/// Maximum accepted byte length of a custom term value.
+pub const CUSTOM_VALUE_MAX_BYTES: u64 = 1024u64
+
+// ---------------------------------------------------------------------------
+// Small byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn is_upper(c: u8) -> bool { c >= 65u8 && c <= 90u8 }
+priv fn is_lower(c: u8) -> bool { c >= 97u8 && c <= 122u8 }
+priv fn is_alpha(c: u8) -> bool { is_upper(c) || is_lower(c) }
+priv fn is_alnum(c: u8) -> bool { is_alpha(c) || is_digit(c) }
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8) }
+priv fn is_word(c: u8) -> bool { is_alnum(c) || c == 95u8 }
+priv fn is_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+priv fn is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 }
+priv fn to_lower(c: u8) -> u8 { if is_upper(c) { c + 32u8 } else { c } }
+priv fn to_upper(c: u8) -> u8 { if is_lower(c) { c - 32u8 } else { c } }
+priv fn digit_val(c: u8) -> u64 { (c - 48u8).to_u64() }
+
+priv fn starts_with_at(b: [u8], pos: u64, lit: str) -> bool {
+    if pos + lit.len() > b.len() {
+        return false
+    }
+    let j = 0u64
+    while j < lit.len() {
+        if b[pos + j] != lit.byte(j) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn starts_with_ci_at(b: [u8], pos: u64, lit: str) -> bool {
+    if pos + lit.len() > b.len() {
+        return false
+    }
+    let j = 0u64
+    while j < lit.len() {
+        if to_lower(b[pos + j]) != to_lower(lit.byte(j)) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn bytes_at(b: [u8], pos: u64, needle: str) -> bool {
+    starts_with_at(b, pos, needle)
+}
+
+priv fn contains_in_range(b: [u8], s: u64, e: u64, lit: str) -> bool {
+    if lit.len() == 0u64 {
+        return true
+    }
+    if e < s || e - s < lit.len() {
+        return false
+    }
+    let p = s
+    while p + lit.len() <= e {
+        if starts_with_at(b, p, lit) {
+            return true
+        }
+        p += 1u64
+    }
+    false
+}
+
+priv fn contains_sub(b: [u8], needle: str) -> bool {
+    contains_in_range(b, 0u64, b.len(), needle)
+}
+
+priv fn find_sub(b: [u8], from: u64, lit: str) -> Option<u64> {
+    let n = b.len()
+    let m = lit.len()
+    if m == 0u64 {
+        return .Some(from)
+    }
+    let p = from
+    while p + m <= n {
+        if starts_with_at(b, p, lit) {
+            return .Some(p)
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn text_slice(text: str, start: u64, end: u64) -> str {
+    let out = ""
+    if end > start {
+        out.push(text[start..end])
+    }
+    out
+}
+
+priv fn bytes_slice_str(b: [u8], start: u64, end: u64) -> str {
+    let out = ""
+    let i = start
+    while i < end {
+        out.push_scalar(b[i].to_u32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+// ---------------------------------------------------------------------------
+// Token grammar
+// ---------------------------------------------------------------------------
+
+/// Tag names reserved for the built-in detectors.
+pub fn is_builtin_tag(tag: str) -> bool {
+    tag == "CONN" || tag == "SECRET" || tag == "ID" || tag == "CARD" ||
+    tag == "USCC" || tag == "PHONE" || tag == "EMAIL" || tag == "IP"
+}
+
+/// Validates a custom label: `[A-Z][A-Z0-9]{0,15}` and not a built-in tag.
+pub fn valid_custom_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0u64 || n > 16u64 {
+        return false
+    }
+    let first = label.byte(0u64)
+    if first < 65u8 || first > 90u8 {
+        return false
+    }
+    let i = 1u64
+    while i < n {
+        let c = label.byte(i)
+        if !(is_upper(c) || is_digit(c)) {
+            return false
+        }
+        i += 1u64
+    }
+    !is_builtin_tag(label)
+}
+
+pub fn render_token(tag: str, index: u64) -> str {
+    let out = "["
+    out.push(tag)
+    out.push("_")
+    out.push_u64(index)
+    out.push("]")
+    out
+}
+
+priv fn parse_core(b: [u8], pos: u64) -> Option<TokenRef> {
+    let n = b.len()
+    if pos >= n || !is_alpha(b[pos]) {
+        return .None
+    }
+    let tag = ""
+    let p = pos
+    let extra = 0u64
+    while p < n && extra < 15u64 && is_alnum(b[p]) {
+        tag.push_scalar(to_upper(b[p]).to_u32())
+        p += 1u64
+        extra += 1u64
+    }
+    if p >= n || b[p] != 95u8 {
+        return .None
+    }
+    p += 1u64
+    if p >= n || b[p] < 49u8 || b[p] > 57u8 {
+        return .None
+    }
+    let index = 0u64
+    let digits = 0u64
+    while p < n && is_digit(b[p]) {
+        if digits >= 12u64 {
+            return .None
+        }
+        index = index * 10u64 + digit_val(b[p])
+        digits += 1u64
+        p += 1u64
+    }
+    if index == 0u64 {
+        return .None
+    }
+    .Some(TokenRef { tag: tag, index: index, start: pos, end: p })
+}
+
+priv fn skip_blanks(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = b.len()
+    while p < n && is_blank(b[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn parse_token_at(b: [u8], pos: u64) -> Option<TokenRef> {
+    let n = b.len()
+    if pos >= n {
+        return .None
+    }
+    let c = b[pos]
+    if c == 91u8 {
+        let core_opt = parse_core(b, pos + 1u64)
+        if core_opt is .Some(core) {
+            if core.end < n && b[core.end] == 93u8 {
+                return .Some(TokenRef { tag: core.tag, index: core.index, start: pos, end: core.end + 1u64 })
+            }
+        }
+        return .None
+    }
+    if c == 123u8 {
+        if !(pos + 1u64 < n && b[pos + 1u64] == 123u8) {
+            return .None
+        }
+        let p = skip_blanks(b, pos + 2u64)
+        let core_opt = parse_core(b, p)
+        if core_opt is .Some(core) {
+            let q = skip_blanks(b, core.end)
+            if q + 1u64 < n && b[q] == 125u8 && b[q + 1u64] == 125u8 {
+                return .Some(TokenRef { tag: core.tag, index: core.index, start: pos, end: q + 2u64 })
+            }
+        }
+        return .None
+    }
+    if c == 60u8 {
+        let p = skip_blanks(b, pos + 1u64)
+        let core_opt = parse_core(b, p)
+        if core_opt is .Some(core) {
+            let q = skip_blanks(b, core.end)
+            if q < n && b[q] == 62u8 {
+                return .Some(TokenRef { tag: core.tag, index: core.index, start: pos, end: q + 1u64 })
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn collect_tokens(b: [u8]) -> Vec<TokenRef> {
+    let out = Vec.new<TokenRef>()
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let tok_opt = parse_token_at(b, i)
+        if tok_opt is .Some(t) {
+            let e = t.end
+            out.push(t)
+            i = e
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn token_at_matches(tokens: [TokenRef], tag: str, index: u64) -> bool {
+    for t in tokens {
+        if t.tag == tag && t.index == index {
+            return true
+        }
+    }
+    false
+}
+
+priv fn overlaps_token(tokens: [TokenRef], start: u64, end: u64) -> bool {
+    for t in tokens {
+        if overlaps(start, end, t.start, t.end) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Vault
+// ---------------------------------------------------------------------------
+
+pub fn Vault.empty() -> Vault {
+    Vault { version: 1u64, entries: Vec.new<VaultEntry>() }
+}
+
+/// Looks up the token string already bound to `(tag, value)`.
+pub fn Vault.token_for(vault: Vault, tag: str, value: str) -> Option<str> {
+    for e in vault.entries {
+        if e.tag == tag && e.value == value {
+            return .Some(render_token(e.tag, e.index))
+        }
+    }
+    .None
+}
+
+/// Looks up the bound entry index for `(tag, value)`, if any.
+pub fn Vault.index_for(vault: Vault, tag: str, value: str) -> Option<u64> {
+    for e in vault.entries {
+        if e.tag == tag && e.value == value {
+            return .Some(e.index)
+        }
+    }
+    .None
+}
+
+/// Looks up a bound value by tag and index (tolerant tags are normalized by caller).
+pub fn Vault.value_for(vault: Vault, tag: str, index: u64) -> Option<str> {
+    for e in vault.entries {
+        if e.tag == tag && e.index == index {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Vault.custom_count(vault: Vault) -> u64 {
+    let count = 0u64
+    for e in vault.entries {
+        if e.custom {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn tag_next_index(vault: Vault, tag: str) -> u64 {
+    let max = 0u64
+    for e in vault.entries {
+        if e.tag == tag && e.index > max {
+            max = e.index
+        }
+    }
+    max + 1u64
+}
+
+priv fn tag_occupied(vault: Vault, tag: str, index: u64) -> bool {
+    for e in vault.entries {
+        if e.tag == tag && e.index == index {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a custom label/value and registers it as a custom vault entry.
+///
+/// Registering the same `(label, value)` again returns the vault unchanged. Validation
+/// errors leave the vault untouched.
+pub fn register_custom(vault: Vault, label: str, value: str) -> Vault fails { Error } {
+    if !valid_custom_label(label) {
+        fail Error.InvalidLabel
+    }
+    if value.len() == 0u64 {
+        fail Error.EmptyValue
+    }
+    if value.len() > CUSTOM_VALUE_MAX_BYTES {
+        fail Error.ValueTooLong
+    }
+    let existing = vault.token_for(label, value)
+    if existing is .Some(_t) {
+        return vault.clone()
+    }
+    let idx = tag_next_index(vault, label)
+    let next = Vault { version: vault.version, entries: vault.entries.clone() }
+    next.entries.push(VaultEntry {
+        tag: label.clone(),
+        index: idx,
+        value: value.clone(),
+        custom: true,
+    })
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Detectors
+// ---------------------------------------------------------------------------
+
+priv fn add_builtin(mut out: Vec<Candidate>, start: u64, end: u64, tag: str, rank: u64, ord: u64) {
+    out.push(Candidate {
+        start: start,
+        end: end,
+        tag: tag.clone(),
+        rank: rank,
+        ord: ord,
+        custom_idx: 0u64,
+    })
+}
+
+priv fn add_custom(mut out: Vec<Candidate>, start: u64, end: u64, tag: str, custom_idx: u64) {
+    out.push(Candidate {
+        start: start,
+        end: end,
+        tag: tag.clone(),
+        rank: 0u64,
+        ord: 0u64,
+        custom_idx: custom_idx,
+    })
+}
+
+priv fn detect_custom(b: [u8], vault: Vault, mut out: Vec<Candidate>) {
+    let n = b.len()
+    let k = 0u64
+    for e in vault.entries {
+        if e.custom && e.value.len() > 0u64 {
+            let m = e.value.len()
+            if m <= n {
+                let pos = 0u64
+                while pos + m <= n {
+                    if bytes_at(b, pos, e.value) {
+                        add_custom(mut out, pos, pos + m, e.tag, k)
+                    }
+                    pos += 1u64
+                }
+            }
+        }
+        k += 1u64
+    }
+}
+
+priv fn is_scheme_char(c: u8) -> bool { is_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8 }
+
+priv fn is_conn_scheme(scheme: str) -> bool {
+    scheme == "postgres" || scheme == "postgresql" || scheme == "mysql" ||
+    scheme == "mongodb" || scheme == "mongodb+srv" || scheme == "redis" ||
+    scheme == "rediss" || scheme == "amqp" || scheme == "amqps" ||
+    scheme == "mssql" || scheme == "sqlserver"
+}
+
+priv fn is_url_delim(c: u8) -> bool {
+    is_space(c) || c == 34u8 || c == 39u8 || c == 96u8 || c == 60u8 || c == 62u8 ||
+    c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 ||
+    c == 44u8 || c == 59u8
+}
+
+priv fn is_url_trailing_punct(c: u8) -> bool {
+    c == 46u8 || c == 44u8 || c == 59u8 || c == 58u8 || c == 33u8 || c == 63u8
+}
+
+priv fn detect_conn(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let matched_conn = false
+        let advance_to = i + 1u64
+        if b[i] == 58u8 && starts_with_at(b, i, "://") {
+            let j = i
+            while j > 0u64 && is_scheme_char(b[j - 1u64]) {
+                j -= 1u64
+            }
+            let before_ok = j == 0u64 || !is_word(b[j - 1u64])
+            let scheme = ""
+            let k = j
+            while k < i {
+                scheme.push_scalar(to_lower(b[k]).to_u32())
+                k += 1u64
+            }
+            if before_ok && j < i && is_conn_scheme(scheme) {
+                let urls = i + 3u64
+                let p = urls
+                while p < n && !is_url_delim(b[p]) {
+                    p += 1u64
+                }
+                let end = p
+                while end > urls && is_url_trailing_punct(b[end - 1u64]) {
+                    end -= 1u64
+                }
+                let q = urls
+                let found_at = false
+                let at = 0u64
+                while q < end && !found_at {
+                    let c = b[q]
+                    if c == 47u8 || c == 63u8 || c == 35u8 {
+                        q = end
+                    } else if c == 64u8 {
+                        at = q
+                        found_at = true
+                    } else {
+                        q += 1u64
+                    }
+                }
+                if found_at {
+                    let colon = 0u64
+                    let has_colon = false
+                    let r = urls
+                    while r < at {
+                        if b[r] == 58u8 {
+                            colon = r
+                            has_colon = true
+                        }
+                        r += 1u64
+                    }
+                    if has_colon && colon >= urls && colon + 1u64 < at {
+                        add_builtin(mut out, j, end, "CONN", 1u64, 1u64)
+                        matched_conn = true
+                        if end > i {
+                            advance_to = end
+                        }
+                    }
+                }
+                if !matched_conn {
+                    if end > i {
+                        advance_to = end
+                    } else {
+                        advance_to = i + 3u64
+                    }
+                }
+            } else {
+                advance_to = i + 3u64
+            }
+        }
+        i = if advance_to > i { advance_to } else { i + 1u64 }
+    }
+}
+
+// --- Provider tokens, PEM, Bearer, JWT, .env assignments ---
+
+priv fn is_secret_char(c: u8) -> bool { is_alnum(c) || c == 95u8 || c == 45u8 }
+priv fn is_b64url(c: u8) -> bool { is_alnum(c) || c == 45u8 || c == 95u8 }
+
+priv fn run_secret(b: [u8], from: u64) -> u64 {
+    let p = from
+    let n = b.len()
+    while p < n && is_secret_char(b[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn run_alnum(b: [u8], from: u64) -> u64 {
+    let p = from
+    let n = b.len()
+    while p < n && is_alnum(b[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn token_before_ok(b: [u8], i: u64) -> bool {
+    if i == 0u64 {
+        return true
+    }
+    let c = b[i - 1u64]
+    !is_word(c) && c != 45u8 && c != 46u8 && c != 43u8 && c != 47u8
+}
+
+priv fn token_after_ok(b: [u8], e: u64) -> bool {
+    if e >= b.len() {
+        return true
+    }
+    let c = b[e]
+    !is_word(c) && c != 45u8 && c != 46u8 && c != 43u8
+}
+
+priv fn validate_jwt(b: [u8], s: u64, e: u64) -> bool {
+    if e < s + 20u64 || !starts_with_at(b, s, "eyJ") {
+        return false
+    }
+    let dots = 0u64
+    let seg_len = 0u64
+    let p = s
+    let valid = true
+    while p < e && valid {
+        let c = b[p]
+        if c == 46u8 {
+            if seg_len == 0u64 {
+                valid = false
+            } else {
+                dots += 1u64
+                seg_len = 0u64
+            }
+        } else if is_b64url(c) {
+            seg_len += 1u64
+        } else {
+            valid = false
+        }
+        p += 1u64
+    }
+    valid && seg_len > 0u64 && dots == 2u64
+}
+
+priv fn detect_provider_tokens(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let added = false
+        let end_found = i
+        if token_before_ok(b, i) {
+            // OpenAI / Anthropic style: sk-<16+ secret chars>
+            if !added && starts_with_at(b, i, "sk-") {
+                let e = run_secret(b, i + 3u64)
+                if e - (i + 3u64) >= 16u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // Stripe live/test secret and restricted keys
+            if !added && (starts_with_at(b, i, "sk_live_") || starts_with_at(b, i, "sk_test_") ||
+                starts_with_at(b, i, "rk_live_") || starts_with_at(b, i, "rk_test_")) {
+                let e = run_alnum(b, i + 8u64)
+                if e - (i + 8u64) >= 16u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // GitHub classic tokens
+            if !added && (starts_with_at(b, i, "ghp_") || starts_with_at(b, i, "gho_") ||
+                starts_with_at(b, i, "ghu_") || starts_with_at(b, i, "ghs_") ||
+                starts_with_at(b, i, "ghr_")) {
+                let e = run_alnum(b, i + 4u64)
+                if e - (i + 4u64) >= 20u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // GitHub fine-grained tokens
+            if !added && starts_with_at(b, i, "github_pat_") {
+                let e = run_secret(b, i + 11u64)
+                if e - (i + 11u64) >= 20u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // GitLab personal access token
+            if !added && starts_with_at(b, i, "glpat-") {
+                let e = run_secret(b, i + 6u64)
+                if e - (i + 6u64) >= 16u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // AWS access key id
+            if !added && (starts_with_at(b, i, "AKIA") || starts_with_at(b, i, "ASIA")) {
+                let e = run_alnum(b, i)
+                if e - i == 20u64 && token_after_ok(b, e) {
+                    let ok_upper = true
+                    let p = i
+                    while p < e {
+                        let c = b[p]
+                        if !(is_upper(c) || is_digit(c)) {
+                            ok_upper = false
+                        }
+                        p += 1u64
+                    }
+                    if ok_upper {
+                        add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                        added = true
+                        end_found = e
+                    }
+                }
+            }
+            // Slack tokens xox[baprs]-...
+            if !added && starts_with_at(b, i, "xox") && i + 4u64 < n && b[i + 4u64] == 45u8 {
+                let kind = b[i + 3u64]
+                if kind == 98u8 || kind == 97u8 || kind == 112u8 || kind == 114u8 || kind == 115u8 {
+                    let e = run_secret(b, i + 5u64)
+                    if e - (i + 5u64) >= 10u64 && token_after_ok(b, e) {
+                        add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                        added = true
+                        end_found = e
+                    }
+                }
+            }
+            // Google API keys AIza + 35 chars
+            if !added && starts_with_at(b, i, "AIza") {
+                let e = run_secret(b, i + 4u64)
+                if e - (i + 4u64) == 35u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // npm access tokens
+            if !added && starts_with_at(b, i, "npm_") {
+                let e = run_alnum(b, i + 4u64)
+                if e - (i + 4u64) >= 20u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // Hugging Face tokens
+            if !added && starts_with_at(b, i, "hf_") {
+                let e = run_alnum(b, i + 3u64)
+                if e - (i + 3u64) >= 20u64 && token_after_ok(b, e) {
+                    add_builtin(mut out, i, e, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = e
+                }
+            }
+            // JWT compact serialization
+            if !added && starts_with_at(b, i, "eyJ") {
+                let p = i
+                while p < n && (is_b64url(b[p]) || b[p] == 46u8) {
+                    p += 1u64
+                }
+                if validate_jwt(b, i, p) && token_after_ok(b, p) {
+                    add_builtin(mut out, i, p, "SECRET", 2u64, 2u64)
+                    added = true
+                    end_found = p
+                }
+            }
+        }
+        if added {
+            i = end_found
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn detect_bearer(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let next_i = i + 1u64
+        if token_before_ok(b, i) && starts_with_ci_at(b, i, "bearer") {
+            let after = i + 6u64
+            let word_after = after < n && is_word(b[after])
+            if !word_after {
+                let p = skip_blanks(b, after)
+                if p > after {
+                    let ts = p
+                    while p < n && (is_alnum(b[p]) || b[p] == 46u8 || b[p] == 95u8 ||
+                        b[p] == 126u8 || b[p] == 43u8 || b[p] == 47u8 || b[p] == 61u8 ||
+                        b[p] == 45u8) {
+                        p += 1u64
+                    }
+                    if p - ts >= 12u64 {
+                        add_builtin(mut out, ts, p, "SECRET", 2u64, 2u64)
+                        next_i = p
+                    }
+                }
+            }
+        }
+        i = next_i
+    }
+}
+
+priv fn detect_pem(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let jumped = false
+        if starts_with_at(b, i, "-----BEGIN ") {
+            let hdr_opt = find_sub(b, i + 11u64, "-----")
+            if hdr_opt is .Some(hdr_end) {
+                if contains_in_range(b, i + 11u64, hdr_end, "PRIVATE KEY") {
+                    let header_stop = hdr_end + 5u64
+                    let end_start_opt = find_sub(b, header_stop, "-----END ")
+                    let end = n
+                    if end_start_opt is .Some(end_start) {
+                        let end_dashes_opt = find_sub(b, end_start + 9u64, "-----")
+                        if end_dashes_opt is .Some(end_dashes) {
+                            end = end_dashes + 5u64
+                        }
+                    }
+                    add_builtin(mut out, i, end, "SECRET", 2u64, 2u64)
+                    i = end
+                    jumped = true
+                }
+            }
+        }
+        if !jumped {
+            i += 1u64
+        }
+    }
+}
+
+priv fn is_sensitive_key(key: str) -> bool {
+    let word = ""
+    let segs = Vec.new<str>()
+    let kb: [u8] = key
+    let ki = 0u64
+    while ki < kb.len() {
+        let ch = to_upper(kb[ki])
+        if ch == 95u8 || ch == 45u8 || ch == 46u8 {
+            if word.len() > 0u64 {
+                segs.push(move word)
+                word = ""
+            }
+        } else if is_upper(ch) || is_digit(ch) {
+            word.push_scalar(ch.to_u32())
+        }
+        ki += 1u64
+    }
+    if word.len() > 0u64 {
+        segs.push(move word)
+    }
+    let prev = ""
+    let idx = 0u64
+    for seg in segs {
+        if seg == "SECRET" || seg == "PASSWORD" || seg == "PASSWD" || seg == "PASS" ||
+            seg == "TOKEN" || seg == "APIKEY" || seg == "CREDENTIAL" || seg == "CREDENTIALS" ||
+            seg == "PASSPHRASE" {
+            return true
+        }
+        if seg == "KEY" && idx > 0u64 && (prev == "API" || prev == "ACCESS" || prev == "PRIVATE" ||
+            prev == "SECRET" || prev == "AUTH" || prev == "ENCRYPTION" || prev == "SIGNING" ||
+            prev == "CLIENT" || prev == "MASTER") {
+            return true
+        }
+        prev = seg.clone()
+        idx += 1u64
+    }
+    false
+}
+
+priv fn detect_env(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let line_start = 0u64
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && b[line_end] != 10u8 {
+            line_end += 1u64
+        }
+        let mut_p = skip_blanks(b, line_start)
+        if starts_with_at(b, mut_p, "export") && mut_p + 6u64 < line_end && is_blank(b[mut_p + 6u64]) {
+            mut_p = skip_blanks(b, mut_p + 6u64)
+        }
+        let ks = mut_p
+        while mut_p < line_end && (is_alnum(b[mut_p]) || b[mut_p] == 95u8) {
+            mut_p += 1u64
+        }
+        let ke = mut_p
+        if ke > ks {
+            let q = skip_blanks(b, ke)
+            if q < line_end && b[q] == 61u8 && !(q + 1u64 < line_end && b[q + 1u64] == 61u8) {
+                let key = bytes_slice_str(b, ks, ke)
+                if is_sensitive_key(key) {
+                    let vs = skip_blanks(b, q + 1u64)
+                    let ve = vs
+                    let value_start = vs
+                    if vs < line_end && (b[vs] == 34u8 || b[vs] == 39u8) {
+                        let quote = b[vs]
+                        let qq = vs + 1u64
+                        while qq < line_end && b[qq] != quote {
+                            qq += 1u64
+                        }
+                        ve = qq
+                        value_start = vs + 1u64
+                    } else {
+                        let qq = vs
+                        while qq < line_end && b[qq] != 13u8 {
+                            qq += 1u64
+                        }
+                        ve = qq
+                        while ve > vs && is_blank(b[ve - 1u64]) {
+                            ve -= 1u64
+                        }
+                    }
+                    if ve > value_start && b[value_start] != 36u8 {
+                        add_builtin(mut out, value_start, ve, "SECRET", 2u64, 2u64)
+                    }
+                }
+            }
+        }
+        if line_end < n {
+            line_start = line_end + 1u64
+        } else {
+            line_start = n
+        }
+    }
+}
+
+// --- PII / financial validators ---
+
+priv fn detect_cn_id(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    if n < 18u64 {
+        return
+    }
+    let weights = [7u64, 9u64, 10u64, 5u64, 8u64, 4u64, 2u64, 1u64, 6u64, 3u64, 7u64, 9u64, 10u64, 5u64, 8u64, 4u64, 2u64]
+    let check_chars = "10X98765432"
+    let i = 0u64
+    while i + 18u64 <= n {
+        let prev_ok = i == 0u64 || !is_word(b[i - 1u64])
+        let next_ok = i + 18u64 == n || !is_word(b[i + 18u64])
+        let matched = false
+        if prev_ok && next_ok {
+            let digits_ok = true
+            let k = 0u64
+            while k < 17u64 {
+                if !is_digit(b[i + k]) {
+                    digits_ok = false
+                }
+                k += 1u64
+            }
+            let check = b[i + 17u64]
+            let check_ok = is_digit(check) || check == 88u8
+            if digits_ok && check_ok {
+                let sum = 0u64
+                let j = 0u64
+                while j < 17u64 {
+                    sum += digit_val(b[i + j]) * weights[j]
+                    j += 1u64
+                }
+                if check_chars.byte(sum % 11u64) == check {
+                    add_builtin(mut out, i, i + 18u64, "ID", 3u64, 3u64)
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            i += 18u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn detect_us_ssn(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    if n < 11u64 {
+        return
+    }
+    let i = 0u64
+    while i + 11u64 <= n {
+        let prev_ok = i == 0u64 || !is_word(b[i - 1u64])
+        let next_ok = i + 11u64 == n || !is_word(b[i + 11u64])
+        let matched = false
+        if prev_ok && next_ok && b[i + 3u64] == 45u8 && b[i + 6u64] == 45u8 &&
+            is_digit(b[i]) && is_digit(b[i + 1u64]) && is_digit(b[i + 2u64]) &&
+            is_digit(b[i + 4u64]) && is_digit(b[i + 5u64]) &&
+            is_digit(b[i + 7u64]) && is_digit(b[i + 8u64]) && is_digit(b[i + 9u64]) &&
+            is_digit(b[i + 10u64]) {
+            let area = digit_val(b[i]) * 100u64 + digit_val(b[i + 1u64]) * 10u64 + digit_val(b[i + 2u64])
+            let group = digit_val(b[i + 4u64]) * 10u64 + digit_val(b[i + 5u64])
+            let serial = digit_val(b[i + 7u64]) * 1000u64 + digit_val(b[i + 8u64]) * 100u64 +
+                digit_val(b[i + 9u64]) * 10u64 + digit_val(b[i + 10u64])
+            if area != 0u64 && area != 666u64 && area < 900u64 && group != 0u64 && serial != 0u64 {
+                add_builtin(mut out, i, i + 11u64, "ID", 3u64, 3u64)
+                matched = true
+            }
+        }
+        if matched {
+            i += 11u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn luhn_valid(digits: Vec<u8>) -> bool {
+    let n = digits.len()
+    let sum = 0u64
+    let k = 0u64
+    while k < n {
+        let d = digit_val(digits[n - 1u64 - k])
+        if k % 2u64 == 1u64 {
+            let doubled = d * 2u64
+            if doubled > 9u64 {
+                sum += doubled - 9u64
+            } else {
+                sum += doubled
+            }
+        } else {
+            sum += d
+        }
+        k += 1u64
+    }
+    sum % 10u64 == 0u64
+}
+
+priv fn detect_cards(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let prev_ok = i == 0u64 || !is_word(b[i - 1u64])
+        let matched = false
+        let next_i = i + 1u64
+        if is_digit(b[i]) && prev_ok {
+            let digits = Vec.new<u8>()
+            let p = i
+            let active = true
+            while p < n && active {
+                if is_digit(b[p]) {
+                    digits.push(b[p])
+                    p += 1u64
+                } else if (b[p] == 32u8 || b[p] == 45u8) && p + 1u64 < n &&
+                    is_digit(b[p + 1u64]) && digits.len() > 0u64 {
+                    p += 1u64
+                } else {
+                    active = false
+                }
+            }
+            let count = digits.len()
+            let next_ok = p == n || !is_word(b[p])
+            if count >= 13u64 && count <= 19u64 && next_ok && luhn_valid(digits) {
+                add_builtin(mut out, i, p, "CARD", 3u64, 4u64)
+                matched = true
+                next_i = p
+            }
+        }
+        i = if matched { next_i } else { i + 1u64 }
+    }
+}
+
+priv fn uscc_val(c: u8) -> Option<u64> {
+    let alphabet = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+    let k = 0u64
+    while k < alphabet.len() {
+        if alphabet.byte(k) == c {
+            return .Some(k)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn detect_uscc(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    if n < 18u64 {
+        return
+    }
+    let weights = [1u64, 3u64, 9u64, 27u64, 19u64, 26u64, 16u64, 17u64, 20u64, 29u64, 25u64, 13u64, 8u64, 24u64, 10u64, 30u64, 28u64]
+    let alphabet = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+    let i = 0u64
+    while i + 18u64 <= n {
+        let prev_ok = i == 0u64 || !is_word(b[i - 1u64])
+        let next_ok = i + 18u64 == n || !is_word(b[i + 18u64])
+        let matched = false
+        if prev_ok && next_ok && uscc_val(b[i]) is .Some(_v0) {
+            let sum = 0u64
+            let valid = true
+            let k = 0u64
+            while k < 17u64 && valid {
+                let opt = uscc_val(b[i + k])
+                if opt is .Some(v) {
+                    sum += v * weights[k]
+                } else {
+                    valid = false
+                }
+                k += 1u64
+            }
+            if valid {
+                let expected = (31u64 - (sum % 31u64)) % 31u64
+                if b[i + 17u64] == alphabet.byte(expected) {
+                    add_builtin(mut out, i, i + 18u64, "USCC", 3u64, 5u64)
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            i += 18u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+// --- Phones, emails, IPs ---
+
+priv fn cn_mobile_end(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len()
+    if i >= n {
+        return .None
+    }
+    let mut_p = i
+    let first = b[mut_p]
+    if first == 43u8 {
+        if !(mut_p + 2u64 < n && b[mut_p + 1u64] == 56u8 && b[mut_p + 2u64] == 54u8) {
+            return .None
+        }
+        mut_p += 3u64
+        if mut_p < n && (b[mut_p] == 45u8 || b[mut_p] == 32u8) {
+            mut_p += 1u64
+        }
+    } else if first == 56u8 {
+        if !(mut_p + 1u64 < n && b[mut_p + 1u64] == 54u8) {
+            return .None
+        }
+        mut_p += 2u64
+        if mut_p < n && (b[mut_p] == 45u8 || b[mut_p] == 32u8) {
+            mut_p += 1u64
+        }
+    }
+    let num_start = mut_p
+    if num_start + 1u64 >= n || b[num_start] != 49u8 || b[num_start + 1u64] < 51u8 || b[num_start + 1u64] > 57u8 {
+        return .None
+    }
+    mut_p = num_start + 2u64
+    while mut_p < n && is_digit(b[mut_p]) {
+        mut_p += 1u64
+    }
+    if mut_p - num_start != 11u64 {
+        return .None
+    }
+    .Some(mut_p)
+}
+
+priv fn e164_end(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len()
+    if i >= n || b[i] != 43u8 {
+        return .None
+    }
+    let p = i + 1u64
+    if p >= n || b[p] < 49u8 || b[p] > 57u8 {
+        return .None
+    }
+    let mut_p = p
+    let digits = 0u64
+    while mut_p < n && is_digit(b[mut_p]) && digits < 16u64 {
+        mut_p += 1u64
+        digits += 1u64
+    }
+    if digits < 8u64 || digits > 15u64 {
+        return .None
+    }
+    .Some(mut_p)
+}
+
+priv fn detect_phones(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        let prev_ok = i == 0u64 || (!is_word(b[i - 1u64]) && b[i - 1u64] != 43u8 && b[i - 1u64] != 46u8)
+        let added = false
+        let next_i = i + 1u64
+        if prev_ok && (is_digit(c) || c == 43u8) {
+            let cn_opt = cn_mobile_end(b, i)
+            if cn_opt is .Some(e) && (e == n || (!is_word(b[e]) && b[e] != 46u8)) {
+                add_builtin(mut out, i, e, "PHONE", 4u64, 6u64)
+                added = true
+                next_i = e
+            }
+            if !added && c == 43u8 {
+                let e164_opt = e164_end(b, i)
+                if e164_opt is .Some(e) && (e == n || !is_word(b[e])) {
+                    add_builtin(mut out, i, e, "PHONE", 4u64, 6u64)
+                    added = true
+                    next_i = e
+                }
+            }
+        }
+        i = if added { next_i } else { i + 1u64 }
+    }
+}
+
+priv fn is_local_char(c: u8) -> bool {
+    is_alnum(c) || c == 46u8 || c == 95u8 || c == 37u8 || c == 43u8 || c == 45u8
+}
+
+priv fn try_email(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len()
+    let p = i
+    let local_len = 0u64
+    let prev_dot = false
+    let local_valid = true
+    while p < n && is_local_char(b[p]) {
+        let c = b[p]
+        if c == 46u8 {
+            if local_len == 0u64 || prev_dot {
+                local_valid = false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        if local_len >= 64u64 {
+            return .None
+        }
+        local_len += 1u64
+        p += 1u64
+    }
+    if !local_valid || local_len == 0u64 || prev_dot {
+        return .None
+    }
+    if p >= n || b[p] != 64u8 {
+        return .None
+    }
+    p += 1u64
+    let labels = 0u64
+    let last_len = 0u64
+    let last_is_alpha = false
+    let domain_start = p
+    let active = true
+    while active {
+        let ls = p
+        let only_alpha = true
+        while p < n && (is_alnum(b[p]) || b[p] == 45u8) {
+            if !is_alpha(b[p]) {
+                only_alpha = false
+            }
+            p += 1u64
+        }
+        let ll = p - ls
+        if ll == 0u64 || ll > 63u64 || b[ls] == 45u8 || b[p - 1u64] == 45u8 {
+            return .None
+        }
+        labels += 1u64
+        last_len = ll
+        last_is_alpha = only_alpha
+        if p < n && b[p] == 46u8 {
+            p += 1u64
+        } else {
+            active = false
+        }
+    }
+    if labels < 2u64 || last_len < 2u64 || !last_is_alpha {
+        return .None
+    }
+    if p - domain_start > 253u64 {
+        return .None
+    }
+    if p < n && (is_alnum(b[p]) || b[p] == 45u8 || b[p] == 46u8 || b[p] == 95u8) {
+        return .None
+    }
+    .Some(p)
+}
+
+priv fn detect_emails(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let prev_ok = i == 0u64 || !is_local_char(b[i - 1u64])
+        let added = false
+        let next_i = i + 1u64
+        if prev_ok && is_local_char(b[i]) {
+            let em_opt = try_email(b, i)
+            if em_opt is .Some(e) {
+                add_builtin(mut out, i, e, "EMAIL", 4u64, 7u64)
+                added = true
+                next_i = e
+            }
+        }
+        i = if added { next_i } else { i + 1u64 }
+    }
+}
+
+priv fn parse_ipv4(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len()
+    let p = i
+    let octet = 0u64
+    while octet < 4u64 {
+        if p >= n || !is_digit(b[p]) {
+            return .None
+        }
+        let os = p
+        if b[p] == 48u8 {
+            p += 1u64
+            if p < n && is_digit(b[p]) {
+                return .None
+            }
+        } else {
+            let val = 0u64
+            while p < n && is_digit(b[p]) && p - os < 3u64 {
+                val = val * 10u64 + digit_val(b[p])
+                p += 1u64
+            }
+            if val > 255u64 {
+                return .None
+            }
+        }
+        if octet < 3u64 {
+            if p >= n || b[p] != 46u8 {
+                return .None
+            }
+            p += 1u64
+        }
+        octet += 1u64
+    }
+    .Some(p)
+}
+
+priv fn detect_ipv4(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let added = false
+        let next_i = i + 1u64
+        if is_digit(b[i]) {
+            let prev_ok = i == 0u64 ||
+                (!is_word(b[i - 1u64]) && b[i - 1u64] != 95u8 &&
+                 !(b[i - 1u64] == 46u8 && i >= 2u64 && (is_word(b[i - 2u64]) || b[i - 2u64] == 46u8)))
+            if prev_ok {
+                let ip_opt = parse_ipv4(b, i)
+                if ip_opt is .Some(e) {
+                    let next_ok = e >= n ||
+                        (!is_word(b[e]) && b[e] != 95u8 &&
+                         !(b[e] == 46u8 && e + 1u64 < n && (is_alnum(b[e + 1u64]) || b[e + 1u64] == 46u8)))
+                    if next_ok {
+                        add_builtin(mut out, i, e, "IP", 4u64, 8u64)
+                        added = true
+                        next_i = e
+                    }
+                }
+            }
+        }
+        i = if added { next_i } else { i + 1u64 }
+    }
+}
+
+priv fn validate_ipv6(b: [u8], s: u64, e: u64) -> bool {
+    if e <= s {
+        return false
+    }
+    let colons = 0u64
+    let cq = s
+    while cq < e {
+        if b[cq] == 58u8 {
+            colons += 1u64
+        }
+        cq += 1u64
+    }
+    if colons < 2u64 {
+        return false
+    }
+    let p = s
+    let groups = 0u64
+    let seen_double = false
+    let valid = true
+    if b[p] == 58u8 {
+        if p + 1u64 < e && b[p + 1u64] == 58u8 {
+            seen_double = true
+            p += 2u64
+        } else {
+            valid = false
+        }
+    }
+    while p < e && valid {
+        let ts = p
+        let has_dot = false
+        while p < e && b[p] != 58u8 {
+            if b[p] == 46u8 {
+                has_dot = true
+            }
+            p += 1u64
+        }
+        let tl = p - ts
+        if tl == 0u64 {
+            valid = false
+        } else if has_dot {
+            if p != e {
+                valid = false
+            } else {
+                let ip_opt = parse_ipv4(b, ts)
+                if ip_opt is .Some(ip_end) && ip_end == e {
+                    groups += 2u64
+                } else {
+                    valid = false
+                }
+            }
+        } else {
+            if tl > 4u64 {
+                valid = false
+            } else {
+                let k = 0u64
+                while k < tl && valid {
+                    if !is_hex(b[ts + k]) {
+                        valid = false
+                    }
+                    k += 1u64
+                }
+                if valid {
+                    groups += 1u64
+                }
+            }
+        }
+        if valid && p < e {
+            // b[p] == ':'
+            if p + 1u64 < e && b[p + 1u64] == 58u8 {
+                if seen_double {
+                    valid = false
+                } else {
+                    seen_double = true
+                    p += 2u64
+                }
+            } else {
+                p += 1u64
+                if p == e {
+                    valid = false
+                }
+            }
+        }
+    }
+    if !valid {
+        return false
+    }
+    if seen_double {
+        groups <= 7u64
+    } else {
+        groups == 8u64
+    }
+}
+
+priv fn try_ipv6(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len()
+    if i >= n || !(is_hex(b[i]) || b[i] == 58u8) {
+        return .None
+    }
+    let r0 = i
+    while r0 < n && (is_hex(b[r0]) || b[r0] == 58u8 || b[r0] == 46u8) {
+        r0 += 1u64
+    }
+    let r1 = r0
+    while r1 > i && b[r1 - 1u64] == 46u8 {
+        r1 -= 1u64
+    }
+    let r = r1
+    if r > i && b[r - 1u64] == 58u8 && !(r - i >= 2u64 && b[r - 2u64] == 58u8) {
+        r -= 1u64
+    }
+    if r <= i {
+        return .None
+    }
+    if validate_ipv6(b, i, r) {
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn detect_ipv6(b: [u8], mut out: Vec<Candidate>) {
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let added = false
+        let next_i = i + 1u64
+        let prev_ok = i == 0u64 ||
+            (!is_word(b[i - 1u64]) && b[i - 1u64] != 58u8 && b[i - 1u64] != 46u8 && b[i - 1u64] != 95u8)
+        if prev_ok && (is_hex(b[i]) || b[i] == 58u8) {
+            let ip_opt = try_ipv6(b, i)
+            if ip_opt is .Some(e) {
+                let next_ok = e >= n ||
+                    (!is_word(b[e]) && b[e] != 58u8 && b[e] != 95u8 &&
+                     !(b[e] == 46u8 && e + 1u64 < n && is_alnum(b[e + 1u64])))
+                if next_ok {
+                    add_builtin(mut out, i, e, "IP", 4u64, 8u64)
+                    added = true
+                    next_i = e
+                }
+            }
+        }
+        i = if added { next_i } else { i + 1u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate collection, overlap resolution, masking
+// ---------------------------------------------------------------------------
+
+priv fn resolve_before(a: Candidate, b: Candidate) -> bool {
+    if a.rank != b.rank {
+        return a.rank < b.rank
+    }
+    if a.start != b.start {
+        return a.start < b.start
+    }
+    if a.end != b.end {
+        return a.end > b.end
+    }
+    if a.ord != b.ord {
+        return a.ord < b.ord
+    }
+    a.custom_idx < b.custom_idx
+}
+
+priv fn collect_candidates(b: [u8], vault: Vault, tokens: [TokenRef]) -> Vec<Candidate> {
+    let raw = Vec.new<Candidate>()
+    detect_custom(b, vault, mut raw)
+    detect_conn(b, mut raw)
+    detect_pem(b, mut raw)
+    detect_provider_tokens(b, mut raw)
+    detect_bearer(b, mut raw)
+    detect_env(b, mut raw)
+    detect_cn_id(b, mut raw)
+    detect_us_ssn(b, mut raw)
+    detect_cards(b, mut raw)
+    detect_uscc(b, mut raw)
+    detect_phones(b, mut raw)
+    detect_emails(b, mut raw)
+    detect_ipv4(b, mut raw)
+    detect_ipv6(b, mut raw)
+    let filtered = Vec.new<Candidate>()
+    for c in raw {
+        if !overlaps_token(tokens, c.start, c.end) {
+            filtered.push(c.clone())
+        }
+    }
+    let remaining = filtered
+    let kept = Vec.new<Candidate>()
+    while remaining.len() > 0u64 {
+        let bi = 0u64
+        let k = 1u64
+        while k < remaining.len() {
+            if resolve_before(remaining[k], remaining[bi]) {
+                bi = k
+            }
+            k += 1u64
+        }
+        let best = remaining[bi].clone()
+        let next_remaining = Vec.new<Candidate>()
+        let j = 0u64
+        while j < remaining.len() {
+            if j != bi {
+                next_remaining.push(remaining[j].clone())
+            }
+            j += 1u64
+        }
+        remaining = next_remaining
+        let conflict = false
+        for c in kept {
+            if overlaps(c.start, c.end, best.start, best.end) {
+                conflict = true
+            }
+        }
+        if !conflict {
+            kept.push(best)
+        }
+    }
+    let sorted = Vec.new<Candidate>()
+    let pool = kept
+    let left = pool.len()
+    while left > 0u64 {
+        let bi = 0u64
+        let k = 1u64
+        while k < left {
+            if pool[k].start < pool[bi].start ||
+                (pool[k].start == pool[bi].start && pool[k].end > pool[bi].end) {
+                bi = k
+            }
+            k += 1u64
+        }
+        sorted.push(pool[bi].clone())
+        let np = Vec.new<Candidate>()
+        let j = 0u64
+        while j < left {
+            if j != bi {
+                np.push(pool[j].clone())
+            }
+            j += 1u64
+        }
+        pool = np
+        left = pool.len()
+    }
+    sorted
+}
+
+priv fn append_escaped_gap(mut out: str, text: str, gs: u64, ge: u64, tokens: [TokenRef]) {
+    if ge <= gs {
+        return
+    }
+    let pos = gs
+    for t in tokens {
+        if t.start >= gs && t.end <= ge {
+            if t.start > pos {
+                out.push(text[pos..t.start])
+            }
+            out.push("\\")
+            out.push(text[t.start..t.end])
+            pos = t.end
+        }
+    }
+    if pos < ge {
+        out.push(text[pos..ge])
+    }
+}
+
+priv fn canonical_token_taken(vault: Vault, tokens: [TokenRef], b: [u8], tag: str, index: u64) -> bool {
+    if tag_occupied(vault, tag, index) {
+        return true
+    }
+    if token_at_matches(tokens, tag, index) {
+        return true
+    }
+    let rendered = render_token(tag, index)
+    contains_sub(b, rendered)
+}
+
+priv fn allocate_index(vault: Vault, tokens: [TokenRef], b: [u8], tag: str) -> u64 {
+    let idx = tag_next_index(vault, tag)
+    while canonical_token_taken(vault, tokens, b, tag, idx) {
+        idx += 1u64
+    }
+    idx
+}
+
+priv fn push_binding(mut bindings: Vec<TokenBinding>, token: str, tag: str, index: u64) {
+    let exists = false
+    for b in bindings {
+        if b.token == token {
+            exists = true
+        }
+    }
+    if !exists {
+        bindings.push(TokenBinding { token: token.clone(), tag: tag.clone(), index: index })
+    }
+}
+
+priv fn mask_core(text: str, vault: Vault) -> MaskResult {
+    let v = vault.clone()
+    let b: [u8] = text
+    let tokens = collect_tokens(b)
+    let accepted = collect_candidates(b, v.clone(), tokens)
+    if accepted.len() == 0u64 {
+        return MaskResult {
+            masked: text.clone(),
+            vault: v.clone(),
+            bindings: Vec.new<TokenBinding>(),
+            changed: false,
+        }
+    }
+    let bindings = Vec.new<TokenBinding>()
+    let out = ""
+    let pos = 0u64
+    for c in accepted {
+        append_escaped_gap(mut out, text, pos, c.start, tokens)
+        let value = text_slice(text, c.start, c.end)
+        let existing_token = v.token_for(c.tag, value)
+        if existing_token is .Some(tok) {
+            let existing_idx_opt = v.index_for(c.tag, value)
+            let existing_idx = 0u64
+            if existing_idx_opt is .Some(ix) {
+                existing_idx = ix
+            }
+            out.push(tok)
+            push_binding(mut bindings, tok, c.tag.clone(), existing_idx)
+        } else {
+            let idx = allocate_index(v, tokens, b, c.tag)
+            let tok = render_token(c.tag, idx)
+            v.entries.push(VaultEntry {
+                tag: c.tag.clone(),
+                index: idx,
+                value: value.clone(),
+                custom: c.rank == 0u64,
+            })
+            out.push(tok)
+            push_binding(mut bindings, tok, c.tag.clone(), idx)
+        }
+        pos = c.end
+    }
+    append_escaped_gap(mut out, text, pos, text.len(), tokens)
+    MaskResult {
+        masked: out,
+        vault: v.clone(),
+        bindings: bindings,
+        changed: true,
+    }
+}
+
+/// Masks `text` with the built-in detectors and existing custom vault entries.
+pub fn mask_text(text: str, vault: Vault) -> MaskResult {
+    mask_core(text, vault)
+}
+
+/// Registers custom terms (validating label and value) and then masks `text`.
+pub fn mask_with_terms(text: str, vault: Vault, terms: Vec<CustomTerm>) -> MaskResult fails { Error } {
+    let v = vault.clone()
+    for t in terms {
+        let t_label = t.label.clone()
+        let t_value = t.value.clone()
+        v = register_custom(v, t_label, t_value)?
+    }
+    return mask_core(text, v)
+}
+
+// ---------------------------------------------------------------------------
+// Restore
+// ---------------------------------------------------------------------------
+
+/// Restores canonical and tolerant token references using `vault`.
+///
+/// A backslash run before a token-shaped span escapes it: one backslash is removed
+/// and the token text stays literal. Unescaped unknown references fail closed with
+/// `UnknownToken`.
+pub fn restore_text(text: str, vault: Vault) -> str fails { Error } {
+    let b: [u8] = text
+    let n = b.len()
+    let out = ""
+    let lit_start = 0u64
+    let i = 0u64
+    while i < n {
+        let moved = false
+        if b[i] == 92u8 {
+            let rs = i
+            let mut_k = i
+            while mut_k < n && b[mut_k] == 92u8 {
+                mut_k += 1u64
+            }
+            let k = mut_k - rs
+            let tok_opt = parse_token_at(b, mut_k)
+            if tok_opt is .Some(t) {
+                out.push(text[lit_start..rs])
+                let pads = k - 1u64
+                let pad = 0u64
+                while pad < pads {
+                    out.push("\\")
+                    pad += 1u64
+                }
+                out.push(text[mut_k..t.end])
+                i = t.end
+                lit_start = i
+                moved = true
+            } else {
+                i = mut_k
+                moved = true
+            }
+        } else {
+            let tok_opt = parse_token_at(b, i)
+            if tok_opt is .Some(t) {
+                out.push(text[lit_start..i])
+                let val_opt = vault.value_for(t.tag, t.index)
+                if val_opt is .Some(val) {
+                    out.push(val)
+                } else {
+                    fail Error.UnknownToken
+                }
+                i = t.end
+                lit_start = i
+                moved = true
+            }
+        }
+        if !moved {
+            i += 1u64
+        }
+    }
+    if lit_start < n {
+        out.push(text[lit_start..n])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Scanning (non-mutating, redacted previews)
+// ---------------------------------------------------------------------------
+
+priv fn preview_value(value: str) -> str {
+    let chars = 0u64
+    for _c in value.chars() {
+        chars += 1u64
+    }
+    if chars <= 4u64 {
+        if value == "****" {
+            return "********"
+        }
+        return "****"
+    }
+    let pfx_end = 0u64
+    let i = 0u64
+    let k = 0u64
+    while i < value.len() && k < 2u64 {
+        let c = value.byte(i)
+        let w = if c < 128u8 { 1u64 } else if c < 224u8 { 2u64 } else if c < 240u8 { 3u64 } else { 4u64 }
+        i += w
+        k += 1u64
+    }
+    pfx_end = i
+    let sfx_start = value.len()
+    let s = 0u64
+    while sfx_start > 0u64 && s < 2u64 {
+        let q = sfx_start - 1u64
+        while q > 0u64 && (value.byte(q) & 192u8) == 128u8 {
+            q -= 1u64
+        }
+        sfx_start = q
+        s += 1u64
+    }
+    let out = ""
+    out.push(value[0u64..pfx_end])
+    out.push("****")
+    out.push(value[sfx_start..value.len()])
+    while out == value {
+        out.push("****")
+    }
+    out
+}
+
+/// Scans `text` without mutating or extending `vault`, returning redacted previews only.
+pub fn scan_text(text: str, vault: Vault) -> ScanResult {
+    let b: [u8] = text
+    let tokens = collect_tokens(b)
+    let accepted = collect_candidates(b, vault, tokens)
+    let findings = Vec.new<Finding>()
+    for c in accepted {
+        let value = text_slice(text, c.start, c.end)
+        let line = 1u64
+        let last_nl = 0u64
+        let found_nl = false
+        let k = 0u64
+        while k < c.start {
+            if b[k] == 10u8 {
+                line += 1u64
+                last_nl = k
+                found_nl = true
+            }
+            k += 1u64
+        }
+        let column = if found_nl { c.start - last_nl } else { c.start + 1u64 }
+        findings.push(Finding {
+            start: c.start,
+            end: c.end,
+            line: line,
+            column: column,
+            tag: c.tag.clone(),
+            preview: preview_value(value),
+        })
+    }
+    let hit = findings.len() > 0u64
+    ScanResult { findings: findings, hit: hit }
+}
+
+pub fn core_ready() -> bool {
+    true
+}

@@ -1,0 +1,493 @@
+namespace bline.mask;
+
+// Formal model of the masking/vault protocol over a finite abstract vault:
+// two SECRET values, two EMAIL values, and one custom PERSON term. Steps call
+// the real mask_text / mask_with_terms / restore_text / scan_text functions,
+// while state records only finite indices plus monitor flags. Mutants inject
+// concrete protocol faults into outputs to prove the monitors are not vacuous.
+
+@derive(Copy, std.Eq, std.Show)
+priv enum FrmBug {
+    None,
+    NoEscape,
+    ReuseIndex,
+    LeakRaw,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct FrmModel {
+    bug: FrmBug,
+}
+
+@derive(std.Eq, std.Hash)
+priv struct FrmState {
+    s_idx: [u8; 2],
+    e_idx: [u8; 2],
+    term_idx: u8,
+    bad_roundtrip: bool,
+    bad_idempotence: bool,
+    bad_leak: bool,
+    bad_alloc: bool,
+    bad_restore_variant: bool,
+    bad_unknown: bool,
+    bad_scan: bool,
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum FrmAct {
+    MaskSecret { sel: u8, literal: bool },
+    MaskEmail { sel: u8 },
+    MaskTerm,
+    RestoreVariants,
+    RestoreUnknown,
+    Scan,
+}
+
+priv fn frm_init_state() -> FrmState {
+    FrmState {
+        s_idx: [0u8, 0u8],
+        e_idx: [0u8, 0u8],
+        term_idx: 0u8,
+        bad_roundtrip: false,
+        bad_idempotence: false,
+        bad_leak: false,
+        bad_alloc: false,
+        bad_restore_variant: false,
+        bad_unknown: false,
+        bad_scan: false,
+    }
+}
+
+priv fn frm_secret(sel: u8) -> str {
+    if sel == 0u8 {
+        return "sk-formalalpha0000000001"
+    }
+    "sk-formalbeta00000000002"
+}
+
+priv fn frm_email(sel: u8) -> str {
+    if sel == 0u8 {
+        return "alpha@example.com"
+    }
+    "beta@example.com"
+}
+
+priv fn frm_vault(s: FrmState) -> Vault {
+    let entries = Vec.new<VaultEntry>()
+    let i = 0u64
+    while i < 2u64 {
+        let ix = s.s_idx[i]
+        if ix > 0u8 {
+            let sel = if i == 0u64 { 0u8 } else { 1u8 }
+            entries.push(VaultEntry {
+                tag: "SECRET",
+                index: ix.to_u64(),
+                value: frm_secret(sel),
+                custom: false,
+            })
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < 2u64 {
+        let ix = s.e_idx[j]
+        if ix > 0u8 {
+            let sel = if j == 0u64 { 0u8 } else { 1u8 }
+            entries.push(VaultEntry {
+                tag: "EMAIL",
+                index: ix.to_u64(),
+                value: frm_email(sel),
+                custom: false,
+            })
+        }
+        j += 1u64
+    }
+    if s.term_idx > 0u8 {
+        entries.push(VaultEntry {
+            tag: "PERSON",
+            index: s.term_idx.to_u64(),
+            value: "Alice Example",
+            custom: true,
+        })
+    }
+    Vault { version: 1u64, entries: entries }
+}
+
+priv fn frm_safe_restore(text: str, vault: Vault) -> str {
+    let result = try {
+        let out = restore_text(text, vault)?
+        out.clone()
+    } catch {
+        Error.InvalidLabel => "<restore-error>",
+        Error.EmptyValue => "<restore-error>",
+        Error.ValueTooLong => "<restore-error>",
+        Error.UnknownToken => "<restore-error>",
+        Error.InvalidText => "<restore-error>",
+    }
+    return result
+}
+
+priv fn frm_term_mask(text: str, vault: Vault) -> MaskResult {
+    let result = try {
+        let r = mask_with_terms(text, vault.clone(), [
+            CustomTerm { label: "PERSON", value: "Alice Example" },
+        ])?
+        r.clone()
+    } catch {
+        Error.InvalidLabel => MaskResult { masked: "", vault: vault.clone(), bindings: Vec.new(), changed: false },
+        Error.EmptyValue => MaskResult { masked: "", vault: vault.clone(), bindings: Vec.new(), changed: false },
+        Error.ValueTooLong => MaskResult { masked: "", vault: vault.clone(), bindings: Vec.new(), changed: false },
+        Error.UnknownToken => MaskResult { masked: "", vault: vault.clone(), bindings: Vec.new(), changed: false },
+        Error.InvalidText => MaskResult { masked: "", vault: vault.clone(), bindings: Vec.new(), changed: false },
+    }
+    return result
+}
+
+priv fn frm_token_text(tag: str, index: u64, variant: u8) -> str {
+    let out = ""
+    let lower = ""
+    let k = 0u64
+    while k < tag.len() {
+        let c = tag.byte(k)
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        lower.push_scalar(lc.to_u32())
+        k += 1u64
+    }
+    if variant == 0u8 {
+        out.push("[")
+        out.push(tag)
+        out.push("_")
+        out.push_u64(index)
+        out.push("]")
+    } else if variant == 1u8 {
+        out.push("[")
+        out.push(lower)
+        out.push("_")
+        out.push_u64(index)
+        out.push("]")
+    } else if variant == 2u8 {
+        out.push("{{")
+        out.push(tag)
+        out.push("_")
+        out.push_u64(index)
+        out.push("}}")
+    } else if variant == 3u8 {
+        out.push("<")
+        out.push(tag)
+        out.push("_")
+        out.push_u64(index)
+        out.push(">")
+    } else if variant == 4u8 {
+        out.push("{{ ")
+        out.push(tag)
+        out.push("_")
+        out.push_u64(index)
+        out.push(" }}")
+    } else {
+        out.push("< ")
+        out.push(tag)
+        out.push("_")
+        out.push_u64(index)
+        out.push(" >")
+    }
+    out
+}
+
+priv fn frm_tag_max_index(vault: Vault, tag: str) -> u64 {
+    let m = 0u64
+    for e in vault.entries {
+        if e.tag == tag && e.index > m {
+            m = e.index
+        }
+    }
+    m
+}
+
+priv fn frm_vault_has_duplicates(vault: Vault) -> bool {
+    let i = 0u64
+    while i < vault.entries.len() {
+        let a = vault.entries[i].clone()
+        let j = i + 1u64
+        while j < vault.entries.len() {
+            let b = vault.entries[j].clone()
+            if a.tag == b.tag && a.index == b.index {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn frm_check_added(mut s: FrmState, bug: FrmBug, r: MaskResult, input: str, raw: str, tag: str, before_vault: Vault) -> FrmState {
+    let masked = r.masked.clone()
+    if bug is FrmBug.NoEscape {
+        masked = masked.replace("\\[SECRET_1]", "[SECRET_1]")
+    }
+    if bug is FrmBug.ReuseIndex {
+        masked = masked.replace("[SECRET_2]", "[SECRET_1]")
+    }
+    if bug is FrmBug.LeakRaw {
+        masked.push(" ")
+        masked.push(raw)
+    }
+    let restored = frm_safe_restore(masked, r.vault.clone())
+    if restored != input {
+        s.bad_roundtrip = true
+    }
+    let second = mask_text(masked, r.vault.clone())
+    if second.changed || second.masked != masked {
+        s.bad_idempotence = true
+    }
+    if masked.contains(raw) {
+        s.bad_leak = true
+    }
+    // Existing entries must remain bound to the same token (append-only).
+    for e in before_vault.entries {
+        let looked = Vault.token_for(r.vault, e.tag, e.value)
+        if looked is .Some(tok) {
+            if tok != render_token(e.tag.clone(), e.index) {
+                s.bad_alloc = true
+            }
+        } else {
+            s.bad_alloc = true
+        }
+    }
+    if frm_vault_has_duplicates(r.vault.clone()) {
+        s.bad_alloc = true
+    }
+    let was_bound = Vault.index_for(before_vault.clone(), tag, raw)
+    let now_bound = Vault.index_for(r.vault.clone(), tag, raw)
+    if now_bound is .Some(ix) {
+        if ix == 0u64 {
+            s.bad_alloc = true
+        }
+        if was_bound is .None && ix <= frm_tag_max_index(before_vault.clone(), tag) {
+            s.bad_alloc = true
+        }
+    } else {
+        s.bad_alloc = true
+    }
+    s
+}
+
+priv fn frm_step_secret(m: FrmModel, s: FrmState, sel: u8, literal: bool) -> Option<FrmState> {
+    if sel > 1u8 {
+        return .None
+    }
+    let before = frm_vault(s.clone())
+    let input = frm_secret(sel)
+    if literal {
+        input.push(" literal [SECRET_1]")
+    }
+    let r = mask_text(input.clone(), before.clone())
+    let fresh = s.clone()
+    let checked = frm_check_added(mut fresh, m.bug, r.clone(), input.clone(), frm_secret(sel), "SECRET", before.clone())
+    let next = checked.clone()
+    let bound = Vault.index_for(r.vault.clone(), "SECRET", frm_secret(sel))
+    if bound is .Some(ix) {
+        next.s_idx[sel.to_u64()] = ix.to_u8()
+    }
+    .Some(next)
+}
+
+priv fn frm_step_email(m: FrmModel, s: FrmState, sel: u8) -> Option<FrmState> {
+    if sel > 1u8 {
+        return .None
+    }
+    let before = frm_vault(s.clone())
+    let input = "mail "
+    input.push(frm_email(sel))
+    let r = mask_text(input.clone(), before.clone())
+    let fresh = s.clone()
+    let checked = frm_check_added(mut fresh, m.bug, r.clone(), input.clone(), frm_email(sel), "EMAIL", before.clone())
+    let bound = Vault.index_for(r.vault.clone(), "EMAIL", frm_email(sel))
+    if bound is .Some(ix) {
+        checked.e_idx[sel.to_u64()] = ix.to_u8()
+    }
+    .Some(checked)
+}
+
+priv fn frm_step_term(m: FrmModel, s: FrmState) -> Option<FrmState> {
+    let before = frm_vault(s.clone())
+    let input = "contact Alice Example"
+    let r = frm_term_mask(input.clone(), before.clone())
+    let fresh = s.clone()
+    let checked = frm_check_added(mut fresh, m.bug, r.clone(), input.clone(), "Alice Example", "PERSON", before.clone())
+    let bound = Vault.index_for(r.vault.clone(), "PERSON", "Alice Example")
+    if bound is .Some(ix) {
+        checked.term_idx = ix.to_u8()
+    }
+    .Some(checked)
+}
+
+priv fn frm_check_restore_result(entry: VaultEntry, variant: u8, got: str, mut s: FrmState) {
+    if got != entry.value {
+        s.bad_restore_variant = true
+    }
+}
+
+priv fn frm_step_restore_variants(s: FrmState) -> Option<FrmState> {
+    let vault = frm_vault(s.clone())
+    if vault.entries.len() == 0u64 {
+        return .None
+    }
+    let next = s.clone()
+    for entry in vault.entries {
+        let variant = 0u8
+        while variant < 6u8 {
+            let input = frm_token_text(entry.tag, entry.index, variant)
+            let got = frm_safe_restore(input, vault)
+            if got != entry.value {
+                next.bad_restore_variant = true
+            }
+            variant += 1u8
+        }
+    }
+    .Some(next)
+}
+
+priv fn frm_step_restore_unknown(s: FrmState) -> Option<FrmState> {
+    let vault = frm_vault(s.clone())
+    let next = s.clone()
+    let variant = 0u8
+    while variant < 3u8 {
+        let input = ""
+        if variant == 0u8 {
+            input.push("[SECRET_999]")
+        } else if variant == 1u8 {
+            input.push("{{SECRET_999}}")
+        } else {
+            input.push("<secret_999>")
+        }
+        let failed_unknown = try {
+            let _out = restore_text(input, vault)?
+            false
+        } catch {
+            Error.UnknownToken => true,
+            Error.InvalidLabel => false,
+            Error.EmptyValue => false,
+            Error.ValueTooLong => false,
+            Error.InvalidText => false,
+        }
+        if !failed_unknown {
+            next.bad_unknown = true
+        }
+        variant += 1u8
+    }
+    .Some(next)
+}
+
+priv fn frm_step_scan(s: FrmState) -> Option<FrmState> {
+    let vault = frm_vault(s.clone())
+    let input = "mix sk-formalalpha0000000001 alpha@example.com Alice Example [SECRET_1]"
+    let scan = scan_text(input, vault.clone())
+    let next = s.clone()
+    if !scan.hit || scan.findings.len() == 0u64 {
+        next.bad_scan = true
+    }
+    for f in scan.findings {
+        if f.preview.len() == 0u64 || !f.preview.contains("****") {
+            next.bad_scan = true
+        }
+        let k = 0u64
+        while k < 2u64 {
+            let sel = if k == 0u64 { 0u8 } else { 1u8 }
+            if f.preview == frm_secret(sel) || f.preview == frm_email(sel) {
+                next.bad_scan = true
+            }
+            k += 1u64
+        }
+        if f.preview == "Alice Example" {
+            next.bad_scan = true
+        }
+    }
+    let clean = scan_text("clean prose v1.2.3.4 at 12:34:56", vault)
+    if clean.hit || clean.findings.len() != 0u64 {
+        next.bad_scan = true
+    }
+    .Some(next)
+}
+
+impl verify.Model<FrmState, FrmAct> for FrmModel {
+    fn init(_m: Self, mut out: Vec<FrmState>) {
+        out.push(frm_init_state())
+    }
+
+    fn actions(_m: Self, _s: FrmState, mut out: Vec<FrmAct>) {
+        for sel: u8 in 0u8..2u8 {
+            out.push(.MaskSecret { sel: sel, literal: false })
+            out.push(.MaskSecret { sel: sel, literal: true })
+            out.push(.MaskEmail { sel: sel })
+        }
+        out.push(.MaskTerm)
+        out.push(.RestoreVariants)
+        out.push(.RestoreUnknown)
+        out.push(.Scan)
+    }
+
+    fn step(m: Self, state: FrmState, a: FrmAct) -> Option<FrmState> {
+        match a {
+            .MaskSecret { sel, literal } => frm_step_secret(m, state, sel, literal),
+            .MaskEmail { sel } => frm_step_email(m, state, sel),
+            .MaskTerm => frm_step_term(m, state),
+            .RestoreVariants => frm_step_restore_variants(state),
+            .RestoreUnknown => frm_step_restore_unknown(state),
+            .Scan => frm_step_scan(state),
+        }
+    }
+
+    fn check(_m: Self, s: FrmState, mut out: Vec<verify.FailureId>) {
+        if s.bad_roundtrip {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("roundtrip_lost")))
+        }
+        if s.bad_idempotence {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("mask_not_idempotent")))
+        }
+        if s.bad_leak {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("raw_value_leaked")))
+        }
+        if s.bad_alloc {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("vault_allocation_invalid")))
+        }
+        if s.bad_restore_variant {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("tolerant_restore_failed")))
+        }
+        if s.bad_unknown {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("unknown_token_accepted")))
+        }
+        if s.bad_scan {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("scan_invariant_failed")))
+        }
+        if s.s_idx[0] > 3u8 || s.s_idx[1] > 3u8 || s.e_idx[0] > 2u8 || s.e_idx[1] > 2u8 || s.term_idx > 1u8 {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("index_out_of_domain")))
+        }
+        if s.s_idx[0] > 0u8 && s.s_idx[0] == s.s_idx[1] {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("secret_index_reused")))
+        }
+        if s.e_idx[0] > 0u8 && s.e_idx[0] == s.e_idx[1] {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("email_index_reused")))
+        }
+    }
+}
+
+test "cp1 formal: masking/vault protocol model proves invariants" {
+    let model = verify.spec<FrmModel, FrmState, FrmAct>(FrmModel { bug: FrmBug.None })
+    let space = model.explore(.{ name: "bline_mask_protocol", deadlock: false })
+    assert space.states_len() > 0u64 && space.is_exhausted()
+}
+
+test "cp1 formal: masking model mutants are caught" {
+    let bad_escape = verify.spec<FrmModel, FrmState, FrmAct>(FrmModel { bug: FrmBug.NoEscape })
+        .try_explore(.{ name: "mask_mutant_no_escape", deadlock: false })
+    let bad_reuse = verify.spec<FrmModel, FrmState, FrmAct>(FrmModel { bug: FrmBug.ReuseIndex })
+        .try_explore(.{ name: "mask_mutant_reuse_index", deadlock: false })
+    let bad_leak = verify.spec<FrmModel, FrmState, FrmAct>(FrmModel { bug: FrmBug.LeakRaw })
+        .try_explore(.{ name: "mask_mutant_leak_raw", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("no_escape", bad_escape.verdict, .{}),
+        verify.breaks("reuse_index", bad_reuse.verdict, .{}),
+        verify.breaks("leak_raw", bad_leak.verdict, .{}),
+    ])
+}

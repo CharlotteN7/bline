@@ -1,0 +1,5 @@
+namespace bline.engine
+
+test "cp0 skeleton is ready" {
+    assert core_ready()
+}

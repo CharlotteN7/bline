@@ -1,0 +1,17 @@
+Workspace {
+    members: [
+        "docs"
+        "packages/bline/mask"
+        "packages/bline/snapshot"
+        "packages/bline/identity"
+        "packages/bline/sync"
+        "packages/bline/store"
+        "packages/bline/engine"
+        "packages/bline/mcp"
+        "apps/bline"
+        "tools/wasm/probe"
+        "tools/bench"
+        "tools/compare"
+    ]
+    toolchain: "0.0.26"
+}

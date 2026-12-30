@@ -1,0 +1,6 @@
+namespace bline.identity
+
+/// CP0 skeleton marker; replaced by the identity core in CP2.
+pub fn core_ready() -> bool {
+    true
+}
