@@ -1,0 +1,190 @@
+namespace bline;
+
+priv fn cli_args4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out.push(d.clone())
+    return out
+}
+
+priv fn cli_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+@tag("native")
+test "cp5 cli: agent mirror parity, exit codes, operator commands, and leak hygiene" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.with_prefix("bline-cp5-cli-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let td2 = std.r#test.TempDir.with_prefix("bline-cp5-git-")?
+        let root2 = td2.path().clone()
+        defer td2.close_quiet()
+
+        // init
+        let code_init = cmd_init(root.clone())
+        let init_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let init_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code_init == 0u8
+        assert init_out.contains("key_id")
+        assert init_err.len() == 0u64
+        cli_clear()
+        let code_init2 = cmd_init(root.clone())
+        let init2_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code_init2 == 1u8
+        assert init2_err.len() > 0u64
+        cli_clear()
+
+        // identity show exposes only public fields
+        let code_id = cmd_identity_show(root.clone())
+        let id_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_id == 0u8
+        assert id_out.contains("signing_key")
+        assert !id_out.contains("signing_seed")
+        assert !id_out.contains("encryption_secret")
+        cli_clear()
+
+        // plant a raw secret outside bline's vault
+        let secret = "sk-abcdefghijklmnop1234"
+        let body = "key "
+        body.push(secret.clone())
+        std.sys.Fs.write(std.path.join(root.clone(), "note.txt".clone()), std.bytes.of_str(body.clone()))?
+
+        // CLI mirror parity for status
+        let expected = bline.mcp.dispatch(root.clone(), "status".clone(), "{}".clone())
+        let expected_line = expected.payload_json.clone()
+        expected_line.push("\n")
+        std.sys.Stdio.Capture.feed_text("{}".clone())
+        let code_status = cmd_agent(cli_args4("agent", "status", "--root", root.clone()))
+        let agent_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let agent_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code_status == 0u8
+        assert agent_out == expected_line
+        assert agent_err.len() == 0u64
+        cli_clear()
+
+        // masked read through CLI mirror: no raw secret on stdout/stderr
+        std.sys.Stdio.Capture.feed_text("{\"path\":\"note.txt\"}".clone())
+        let code_read = cmd_agent(cli_args4("agent", "safe_read_file", "--root", root.clone()))
+        let read_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let read_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code_read == 0u8
+        assert read_out.contains("[SECRET_1]")
+        assert !read_out.contains(secret)
+        assert !read_err.contains(secret)
+        cli_clear()
+
+        // unknown token -> exit 1, sanitized actionable error
+        std.sys.Stdio.Capture.feed_text("{\"path\":\"bad.txt\",\"content\":\"[SECRET_999]\"}".clone())
+        let code_bad = cmd_agent(cli_args4("agent", "safe_write_file", "--root", root.clone()))
+        let bad_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_bad == 1u8
+        assert bad_out.contains("UnknownToken")
+        assert bad_out.contains("\"retryable\":true")
+        assert bad_out.contains("\"hint\"")
+        assert !bad_out.contains(secret)
+        cli_clear()
+
+        // invalid JSON and usage errors
+        std.sys.Stdio.Capture.feed_text("{bad".clone())
+        let code_json = cmd_agent(cli_args4("agent", "status", "--root", root.clone()))
+        let json_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_json == 1u8
+        assert json_out.contains("InvalidArguments")
+        assert !json_out.contains("{bad")
+        cli_clear()
+        let agent_only = Vec.new<str>()
+        agent_only.push("agent".clone())
+        let code_usage = cmd_agent(agent_only)
+        let usage_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code_usage == 2u8
+        assert usage_err.len() > 0u64
+        cli_clear()
+
+        // operator trust add / list / revoke
+        let other = bline.identity.identity_from_seeds([7u8; 32], [9u8; 32])
+        let pub_json = bline.identity.encode_public_identity(other.public.clone())?
+        let pub_file = std.path.join(root.clone(), "other.pub.json".clone())
+        std.sys.Fs.write(pub_file.clone(), std.bytes.of_str(pub_json))?
+        let ta = Vec.new<str>()
+        ta.push("trust".clone())
+        ta.push("add".clone())
+        ta.push("--file".clone())
+        ta.push(pub_file.clone())
+        ta.push("--label".clone())
+        ta.push("peer".clone())
+        let code_ta = cmd_trust_add(root.clone(), ta)
+        let ta_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_ta == 0u8
+        assert ta_out.contains("peer")
+        cli_clear()
+        let code_tl = cmd_trust_list(root.clone())
+        let tl_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_tl == 0u8
+        assert tl_out.contains("peer")
+        cli_clear()
+        let code_tr = cmd_trust_revoke(root.clone(), other.public.key_id.clone())
+        assert code_tr == 0u8
+        cli_clear()
+        let code_tl2 = cmd_trust_list(root.clone())
+        let tl2_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_tl2 == 0u8
+        assert tl2_out.contains("peer")
+        assert tl2_out.contains("revoked")
+        cli_clear()
+
+        // operator remote add / list
+        let hub = std.path.join(root.clone(), "hub".clone())
+        std.sys.Fs.create_dir_mode(hub.clone(), 493u32)?
+        let ra = Vec.new<str>()
+        ra.push("remote".clone())
+        ra.push("add".clone())
+        ra.push("hub".clone())
+        ra.push("--path".clone())
+        ra.push(hub.clone())
+        ra.push("--recipient".clone())
+        ra.push(other.public.key_id.clone())
+        let code_ra = cmd_remote_add(root.clone(), ra)
+        assert code_ra == 0u8
+        cli_clear()
+        let code_rl = cmd_remote_list(root.clone())
+        let rl_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_rl == 0u8
+        assert rl_out.contains("hub")
+        cli_clear()
+
+        // operator import-git live tree baseline and refusal on repeated import
+        let gitdir = std.path.join(root2.clone(), ".git".clone())
+        let refs = std.path.join(gitdir.clone(), "refs".clone())
+        let heads = std.path.join(refs.clone(), "heads".clone())
+        bline.engine.fs_ensure_dir(gitdir.clone())?
+        bline.engine.fs_ensure_dir(refs.clone())?
+        bline.engine.fs_ensure_dir(heads.clone())?
+        std.sys.Fs.write(std.path.join(gitdir.clone(), "HEAD".clone()), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(heads.clone(), "main".clone()), std.bytes.of_str("0123456789abcdef0123456789abcdef01234567\n"))?
+        std.sys.Fs.write(std.path.join(root2.clone(), "hello.txt".clone()), std.bytes.of_str("hi\n"))?
+        let ig = Vec.new<str>()
+        ig.push("import-git".clone())
+        ig.push("--root".clone())
+        ig.push(root2.clone())
+        ig.push("-m".clone())
+        ig.push("import test".clone())
+        let code_ig = cmd_import_git(root2.clone(), ig)
+        let ig_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert code_ig == 0u8
+        assert ig_out.contains("checkpoint_id")
+        cli_clear()
+        let ig2 = Vec.new<str>()
+        ig2.push("import-git".clone())
+        ig2.push("--root".clone())
+        ig2.push(root2.clone())
+        let code_ig2 = cmd_import_git(root2.clone(), ig2)
+        let ig2_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code_ig2 == 1u8
+        assert ig2_err.len() > 0u64
+        cli_clear()
+    }
+}

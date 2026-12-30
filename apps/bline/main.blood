@@ -135,7 +135,7 @@ priv fn lock_store(store: bline.store.Store) -> bline.store.StoreLock needs { st
     }
 }
 
-priv fn cmd_init(root: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn cmd_init(root: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let res = try {
         bline.store.init_store(root.clone())?
     }
@@ -164,7 +164,7 @@ priv fn cmd_init(root: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.St
     }
 }
 
-priv fn cmd_import_git(root: str, args: Vec<str>) -> u8 needs {
+pub fn cmd_import_git(root: str, args: Vec<str>) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
@@ -196,7 +196,7 @@ priv fn cmd_import_git(root: str, args: Vec<str>) -> u8 needs {
     }
 }
 
-priv fn cmd_identity_show(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_identity_show(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let store = bline.store.Store { workspace: root.clone() }
     let res = try {
         let rec = bline.engine.s_load_identity(store)?
@@ -220,7 +220,7 @@ priv fn cmd_identity_show(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn cmd_trust_add(root: str, args: Vec<str>) -> u8 needs {
+pub fn cmd_trust_add(root: str, args: Vec<str>) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Stdio,
@@ -282,7 +282,7 @@ priv fn cmd_trust_add(root: str, args: Vec<str>) -> u8 needs {
     }
 }
 
-priv fn cmd_trust_revoke(root: str, key_id: str) -> u8 needs {
+pub fn cmd_trust_revoke(root: str, key_id: str) -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Stdio,
@@ -326,7 +326,7 @@ priv fn cmd_trust_revoke(root: str, key_id: str) -> u8 needs {
     }
 }
 
-priv fn cmd_trust_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_trust_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let store = bline.store.Store { workspace: root.clone() }
     let trust_res = try {
         let t = bline.engine.s_load_trust(store)?
@@ -345,7 +345,7 @@ priv fn cmd_trust_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     return 0
 }
 
-priv fn cmd_remote_add(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_remote_add(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3u64 {
         return usage_fail()
     }
@@ -385,7 +385,7 @@ priv fn cmd_remote_add(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.
     }
 }
 
-priv fn cmd_remote_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_remote_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let store = bline.store.Store { workspace: root.clone() }
     let res = try {
         let remotes = bline.engine.s_load_remotes(store)?
@@ -409,7 +409,7 @@ priv fn cmd_remote_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn cmd_agent(args: Vec<str>) -> u8 needs {
+pub fn cmd_agent(args: Vec<str>) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
@@ -442,7 +442,7 @@ priv fn cmd_agent(args: Vec<str>) -> u8 needs {
     return 0
 }
 
-priv fn cmd_mcp(args: Vec<str>) -> u8 needs {
+pub fn cmd_mcp(args: Vec<str>) -> u8 needs {
     std.sys.Clock,
     std.sys.Fs,
     std.sys.Random,
