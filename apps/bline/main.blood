@@ -1,6 +1,522 @@
-namespace bline
+namespace bline;
 
-/// CP0 operator CLI skeleton; provisioning commands arrive in CP5.
-pub fn main() -> u8 {
-    0u8
+// Operator provisioning CLI and agent CLI mirror for bline.
+
+@derive(std.Json)
+struct IdentityOut {
+    key_id: str,
+    signing_key: str,
+    encryption_key: str,
+}
+
+@derive(std.Json)
+struct TrustEntryOut {
+    key_id: str,
+    label: str,
+    status: str,
+}
+
+@derive(std.Json)
+struct TrustOut {
+    status: str,
+    key_id: str,
+    label: str,
+}
+
+@derive(std.Json)
+struct RemoteOut {
+    name: str,
+    kind: str,
+    path: str,
+    recipients: Vec<str>,
+}
+
+@derive(std.Json)
+struct ImportOut {
+    checkpoint_id: str,
+    head: str,
+    message: str,
+    files: u64,
+    skipped_symlinks: u64,
+    skipped_hardlinks: u64,
+    skipped_oversize: u64,
+}
+
+priv fn usage_fail() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bline: usage error")
+    return 2
+}
+
+priv fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    return 1
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let line = text.clone()
+    line.push("\n")
+    let res = try {
+        let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(line.clone()))?
+        ok
+    }
+    let _ = match res {
+        .Ok(ok) => ok,
+        .Err(_e) => false,
+    }
+}
+
+priv fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } {
+    write_stdout(std.json.encode(value))
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn root_from(args: Vec<str>) -> str {
+    let opt = flag_value(args, "--root".clone())
+    return match opt {
+        .Some(r) => r,
+        .None => ".".clone(),
+    }
+}
+
+priv fn flag_present(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn collect_recipients(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == "--recipient" {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    return out
+}
+
+priv fn read_file_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(_e) => return .None,
+    }
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    return match text_res {
+        .Ok(t) => .Some(t),
+        .Err(_e) => .None,
+    }
+}
+
+priv fn lock_store(store: bline.store.Store) -> bline.store.StoreLock needs { std.sys.Fs } fails { bline.engine.Error } {
+    let res = try {
+        let l = bline.engine.s_acquire_lock(store)?
+        l
+    }
+    return match res {
+        .Ok(l) => l,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn cmd_init(root: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let res = try {
+        bline.store.init_store(root.clone())?
+    }
+    let store = match res {
+        .Ok(s) => s,
+        .Err(_e) => return fail_msg("bline: init failed"),
+    }
+    let id_res = try {
+        let rec = bline.engine.s_load_identity(store.clone())?
+        rec.public.clone()
+    }
+    match id_res {
+        .Ok(pub_id) => {
+            match try {
+                let text = bline.identity.encode_public_identity(pub_id)?
+                text.clone()
+            } {
+                .Ok(text) => {
+                    write_stdout(text)
+                    return 0
+                }
+                .Err(_e) => return fail_msg("bline: init failed"),
+            }
+        }
+        .Err(_e) => return fail_msg("bline: init failed"),
+    }
+}
+
+priv fn cmd_import_git(root: str, args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let msg_opt = flag_value(args, "-m".clone())
+    let msg = match msg_opt {
+        .Some(m) => m,
+        .None => "".clone(),
+    }
+    let res = try {
+        let r = bline.engine.import_git(root.clone(), msg)?
+        r.clone()
+    }
+    match res {
+        .Ok(r) => {
+            print_json(ImportOut {
+                checkpoint_id: r.checkpoint_id.clone(),
+                head: r.head.clone(),
+                message: r.message.clone(),
+                files: r.files,
+                skipped_symlinks: r.skipped_symlinks,
+                skipped_hardlinks: r.skipped_hardlinks,
+                skipped_oversize: r.skipped_oversize,
+            })
+            return 0
+        }
+        .Err(_e) => return fail_msg("bline: import-git failed"),
+    }
+}
+
+priv fn cmd_identity_show(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = bline.store.Store { workspace: root.clone() }
+    let res = try {
+        let rec = bline.engine.s_load_identity(store)?
+        rec.public.clone()
+    }
+    match res {
+        .Ok(pub_id) => {
+            let enc = try {
+                let t = bline.identity.encode_public_identity(pub_id)?
+                t.clone()
+            }
+            match enc {
+                .Ok(text) => {
+                    write_stdout(text)
+                    return 0
+                }
+                .Err(_e) => return fail_msg("bline: identity failed"),
+            }
+        }
+        .Err(_e) => return fail_msg("bline: identity failed"),
+    }
+}
+
+priv fn cmd_trust_add(root: str, args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let file_opt = flag_value(args.clone(), "--file".clone())
+    let label_opt = flag_value(args, "--label".clone())
+    let .Some(file) = file_opt else { return usage_fail() }
+    let .Some(label) = label_opt else { return usage_fail() }
+    let text_opt = read_file_text_opt(file)
+    let .Some(text) = text_opt else { return fail_msg("bline: trust add failed") }
+    let dec = try {
+        let id = bline.identity.decode_public_identity(text)?
+        id.clone()
+    }
+    let id = match dec {
+        .Ok(v) => v,
+        .Err(_e) => return fail_msg("bline: trust add failed"),
+    }
+    let store = bline.store.Store { workspace: root.clone() }
+    let lock = match try { lock_store(store.clone())? } {
+        .Ok(l) => l,
+        .Err(_e) => return fail_msg("bline: trust add failed"),
+    }
+    defer bline.store.Store.release_lock(lock)
+    let trust_res = try {
+        let t = bline.engine.s_load_trust(store.clone())?
+        t.clone()
+    }
+    let trust = match trust_res {
+        .Ok(t) => t,
+        .Err(_e) => return fail_msg("bline: trust add failed"),
+    }
+    let anchor = bline.identity.TrustAnchor {
+        key_id: id.key_id.clone(),
+        signing_key: id.signing_key.clone(),
+        encryption_key: id.encryption_key.clone(),
+        label: label.clone(),
+        status: bline.identity.TrustStatus.Trusted,
+        added_at_ms: bline.engine.clock_now_ms(),
+        revoked_at_ms: .None,
+    }
+    let add_res = try {
+        let t = bline.identity.trust_add(trust.clone(), anchor)?
+        t.clone()
+    }
+    let next = match add_res {
+        .Ok(t) => t,
+        .Err(_e) => return fail_msg("bline: trust add failed"),
+    }
+    let save_res = try {
+        bline.engine.s_save_trust(store, next)?
+    }
+    match save_res {
+        .Ok(_) => {
+            print_json(TrustOut { status: "trusted".clone(), key_id: id.key_id.clone(), label: label.clone() })
+            return 0
+        }
+        .Err(_e) => return fail_msg("bline: trust add failed"),
+    }
+}
+
+priv fn cmd_trust_revoke(root: str, key_id: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let store = bline.store.Store { workspace: root.clone() }
+    let lock = match try { lock_store(store.clone())? } {
+        .Ok(l) => l,
+        .Err(_e) => return fail_msg("bline: trust revoke failed"),
+    }
+    defer bline.store.Store.release_lock(lock)
+    let trust_res = try {
+        let t = bline.engine.s_load_trust(store.clone())?
+        t.clone()
+    }
+    let trust = match trust_res {
+        .Ok(t) => t,
+        .Err(_e) => return fail_msg("bline: trust revoke failed"),
+    }
+    let rev_res = try {
+        let t = bline.identity.trust_revoke(trust, key_id.clone(), bline.engine.clock_now_ms())?
+        t.clone()
+    }
+    let next = match rev_res {
+        .Ok(t) => t,
+        .Err(_e) => return fail_msg("bline: trust revoke failed"),
+    }
+    let label = ""
+    let found = bline.identity.trust_lookup(next.clone(), key_id.clone())
+    if found is .Some(a) {
+        label = a.label.clone()
+    }
+    let save_res = try {
+        bline.engine.s_save_trust(store, next)?
+    }
+    match save_res {
+        .Ok(_) => {
+            print_json(TrustOut { status: "revoked".clone(), key_id: key_id.clone(), label: label })
+            return 0
+        }
+        .Err(_e) => return fail_msg("bline: trust revoke failed"),
+    }
+}
+
+priv fn cmd_trust_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = bline.store.Store { workspace: root.clone() }
+    let trust_res = try {
+        let t = bline.engine.s_load_trust(store)?
+        t.clone()
+    }
+    let trust = match trust_res {
+        .Ok(t) => t,
+        .Err(_e) => return fail_msg("bline: trust list failed"),
+    }
+    let out = Vec.new<TrustEntryOut>()
+    for a in trust.anchors.clone() {
+        let st = if a.status == bline.identity.TrustStatus.Revoked { "revoked".clone() } else { "trusted".clone() }
+        out.push(TrustEntryOut { key_id: a.key_id.clone(), label: a.label.clone(), status: st })
+    }
+    print_json(out)
+    return 0
+}
+
+priv fn cmd_remote_add(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        return usage_fail()
+    }
+    let name = args[2u64].clone()
+    let path_opt = flag_value(args.clone(), "--path".clone())
+    let .Some(hub) = path_opt else { return usage_fail() }
+    let recipients = collect_recipients(args)
+    if recipients.len() == 0u64 || !hub.starts_with("/") {
+        return usage_fail()
+    }
+    let store = bline.store.Store { workspace: root.clone() }
+    let lock = match try { lock_store(store.clone())? } {
+        .Ok(l) => l,
+        .Err(_e) => return fail_msg("bline: remote add failed"),
+    }
+    defer bline.store.Store.release_lock(lock)
+    let rec = bline.store.RemoteConfig {
+        name: name.clone(),
+        kind: "dir".clone(),
+        path: hub.clone(),
+        recipients: recipients.clone(),
+    }
+    let add_res = try {
+        bline.store.Store.add_remote(store, rec)?
+    }
+    match add_res {
+        .Ok(_) => {
+            print_json(RemoteOut {
+                name: name.clone(),
+                kind: "dir".clone(),
+                path: hub.clone(),
+                recipients: recipients,
+            })
+            return 0
+        }
+        .Err(_e) => return fail_msg("bline: remote add failed"),
+    }
+}
+
+priv fn cmd_remote_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = bline.store.Store { workspace: root.clone() }
+    let res = try {
+        let remotes = bline.engine.s_load_remotes(store)?
+        remotes.clone()
+    }
+    match res {
+        .Ok(remotes) => {
+            let out = Vec.new<RemoteOut>()
+            for r in remotes.clone() {
+                out.push(RemoteOut {
+                    name: r.name.clone(),
+                    kind: r.kind.clone(),
+                    path: r.path.clone(),
+                    recipients: r.recipients.clone(),
+                })
+            }
+            print_json(out)
+            return 0
+        }
+        .Err(_e) => return fail_msg("bline: remote list failed"),
+    }
+}
+
+priv fn cmd_agent(args: Vec<str>) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if args.len() < 2u64 {
+        return usage_fail()
+    }
+    let tool = args[1u64].clone()
+    let root = root_from(args)
+    let in_res = try {
+        let b = std.sys.Stdio.read_all_bytes(4_194_304u64)?
+        b.clone()
+    }
+    let in_bytes = match in_res {
+        .Ok(b) => b,
+        .Err(_e) => return fail_msg("bline: agent failed to read input"),
+    }
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(in_bytes.view_of())
+    let text = match text_res {
+        .Ok(t) => t,
+        .Err(_e) => return fail_msg("bline: agent input is not valid UTF-8"),
+    }
+    let out = bline.mcp.dispatch(root, tool, text)
+    write_stdout(out.payload_json.clone())
+    if out.is_error {
+        return 1
+    }
+    return 0
+}
+
+priv fn cmd_mcp(args: Vec<str>) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    return bline.mcp.run_server(root_from(args))
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        return usage_fail()
+    }
+    let cmd = args[0u64].clone()
+    if cmd == "--version" || cmd == "version" {
+        write_stdout("bline 0.1.0")
+        return 0
+    }
+    if cmd == "mcp" {
+        return cmd_mcp(args)
+    }
+    if cmd == "agent" {
+        return cmd_agent(args)
+    }
+    let root = root_from(args.clone())
+    if cmd == "init" {
+        return cmd_init(root)
+    }
+    if cmd == "import-git" {
+        return cmd_import_git(root, args)
+    }
+    if cmd == "identity" {
+        if args.len() >= 2u64 && args[1u64] == "show" {
+            return cmd_identity_show(root)
+        }
+        return usage_fail()
+    }
+    if cmd == "trust" {
+        if args.len() < 2u64 {
+            return usage_fail()
+        }
+        let sub = args[1u64].clone()
+        if sub == "add" {
+            return cmd_trust_add(root, args)
+        }
+        if sub == "revoke" {
+            if args.len() < 3u64 {
+                return usage_fail()
+            }
+            return cmd_trust_revoke(root, args[2u64].clone())
+        }
+        if sub == "list" {
+            return cmd_trust_list(root)
+        }
+        return usage_fail()
+    }
+    if cmd == "remote" {
+        if args.len() < 2u64 {
+            return usage_fail()
+        }
+        let sub = args[1u64].clone()
+        if sub == "add" {
+            return cmd_remote_add(root, args)
+        }
+        if sub == "list" {
+            return cmd_remote_list(root)
+        }
+        return usage_fail()
+    }
+    return usage_fail()
 }

@@ -1205,6 +1205,17 @@ pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs
     return LogResult { head: head, entries: entries, total: total, truncated: truncated }
 }
 
+pub fn s_save_trust(store: bline.store.Store, trust: bline.identity.TrustStore) needs { std.sys.Fs } fails { Error } {
+    let save_res = try {
+        let _ = bline.store.Store.save_trust(store, trust)?
+        true
+    }
+    return match save_res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
 pub fn core_ready() -> bool {
     return true
 }

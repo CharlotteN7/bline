@@ -1,0 +1,897 @@
+namespace bline.mcp;
+
+// ---------------------------------------------------------------------------
+// Public result envelope
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Outcome {
+    pub payload_json: str,
+    pub is_error: bool,
+}
+
+pub const SERVER_VERSION: str = "0.1.0";
+const MAX_SCAN_FINDINGS: u64 = 200u64;
+const MAX_LIST_PREVIEW: u64 = 200u64;
+
+// ---------------------------------------------------------------------------
+// Argument structs (closed schemas; unknown fields are rejected)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PathArgs {
+    pub path: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WriteFileArgs {
+    pub path: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TermArg {
+    pub label: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaskTextArgs {
+    pub text: str,
+    pub terms: Option<Vec<TermArg>> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScanArgs {
+    pub path: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckpointArgs {
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DiffArgs {
+    pub checkpoint: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LogArgs {
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RewindArgs {
+    pub checkpoint: str,
+    pub dry_run: Option<bool> = .None,
+    pub confirm: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SyncPushArgs {
+    pub remote: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SyncPullArgs {
+    pub remote: str,
+    pub dry_run: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SyncMergeArgs {
+    pub peer: Option<str> = .None,
+    pub checkpoint: Option<str> = .None,
+    pub dry_run: Option<bool> = .None,
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MergeCommitArgs {
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MergeTakeArgs {
+    pub path: str,
+    pub side: str,
+}
+
+// ---------------------------------------------------------------------------
+// Response structs (deterministic compact JSON; no Option fields)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorPayload {
+    pub code: str,
+    pub message: str,
+    pub retryable: bool,
+    pub hint: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TokenJson {
+    pub token: str,
+    pub tag: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SafeReadJson {
+    pub path: str,
+    pub content: str,
+    pub tokens: Vec<TokenJson>,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SafeWriteJson {
+    pub path: str,
+    pub bytes: u64,
+    pub checkpoint: str,
+    pub tokens_restored: u64,
+    pub changed: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SafeDeleteJson {
+    pub path: str,
+    pub deleted: bool,
+    pub bytes: u64,
+    pub checkpoint: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckpointJson {
+    pub checkpoint: str,
+    pub head: str,
+    pub parents: Vec<str>,
+    pub kind: str,
+    pub actor: str,
+    pub message: str,
+    pub created_at_ms: u64,
+    pub files: u64,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_hardlinks: u64,
+    pub skipped_oversize: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusJson {
+    pub head: str,
+    pub clean: bool,
+    pub added: Vec<str>,
+    pub modified: Vec<str>,
+    pub deleted: Vec<str>,
+    pub total_added: u64,
+    pub total_modified: u64,
+    pub total_deleted: u64,
+    pub files: u64,
+    pub merge_pending: bool,
+    pub local_key_id: str,
+    pub truncated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiffEntryJson {
+    pub path: str,
+    pub status: str,
+    pub binary: bool,
+    pub lines: Vec<str>,
+    pub truncated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiffJson {
+    pub base: str,
+    pub live: bool,
+    pub entries: Vec<DiffEntryJson>,
+    pub truncated: bool,
+    pub total_entries: u64,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogEntryJson {
+    pub id: str,
+    pub parents: Vec<str>,
+    pub kind: str,
+    pub actor: str,
+    pub message: str,
+    pub created_at_ms: u64,
+    pub manifest: str,
+    pub files: u64,
+    pub trust: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogJson {
+    pub head: str,
+    pub entries: Vec<LogEntryJson>,
+    pub total: u64,
+    pub truncated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RewindJson {
+    pub target: str,
+    pub dry_run: bool,
+    pub executed: bool,
+    pub head: str,
+    pub pre_restore: str,
+    pub rewind: str,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub unchanged: u64,
+    pub writes: Vec<str>,
+    pub deletes: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MaskJson {
+    pub masked: str,
+    pub tokens: Vec<TokenJson>,
+    pub changed: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanFindingJson {
+    pub path: str,
+    pub line: u64,
+    pub column: u64,
+    pub tag: str,
+    pub preview: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanJson {
+    pub hit: bool,
+    pub findings: Vec<ScanFindingJson>,
+    pub total: u64,
+    pub truncated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PushRecipientJson {
+    pub recipient_key_id: str,
+    pub status: str,
+    pub bundle_id: str,
+    pub checkpoints: u64,
+    pub objects: u64,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncPushJson {
+    pub remote: str,
+    pub head: str,
+    pub auto_sync: str,
+    pub recipients: Vec<PushRecipientJson>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PullReportJson {
+    pub bundle_id: str,
+    pub status: str,
+    pub code: str,
+    pub sender_key_id: str,
+    pub head: str,
+    pub checkpoints: u64,
+    pub objects: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PeerJson {
+    pub author_key_id: str,
+    pub label: str,
+    pub tips: Vec<str>,
+    pub relation: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncPullJson {
+    pub remote: str,
+    pub dry_run: bool,
+    pub blocked: bool,
+    pub imported: Vec<PullReportJson>,
+    pub rejected: Vec<PullReportJson>,
+    pub peers: Vec<PeerJson>,
+    pub fast_forwarded: bool,
+    pub fast_forward_target: str,
+    pub head: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConflictPreviewJson {
+    pub path: str,
+    pub kind: str,
+    pub ours_present: bool,
+    pub theirs_present: bool,
+    pub preview: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeJson {
+    pub status: str,
+    pub dry_run: bool,
+    pub target: str,
+    pub base: str,
+    pub head: str,
+    pub fast_forwarded: bool,
+    pub merged: bool,
+    pub clean: bool,
+    pub auto_sync: str,
+    pub merge_checkpoint: str,
+    pub conflicts: Vec<ConflictPreviewJson>,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeTakeJson {
+    pub path: str,
+    pub side: str,
+    pub deleted: bool,
+    pub bytes: u64,
+    pub remaining: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeCommitJson {
+    pub checkpoint: str,
+    pub head: str,
+    pub files: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeAbortJson {
+    pub head: str,
+    pub pre_restore: str,
+    pub rewind: str,
+    pub already_restored: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Tool table
+// ---------------------------------------------------------------------------
+
+pub fn tool_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    names.push("safe_read_file".clone())
+    names.push("safe_write_file".clone())
+    names.push("safe_delete_file".clone())
+    names.push("mask_text".clone())
+    names.push("scan_path".clone())
+    names.push("checkpoint".clone())
+    names.push("status".clone())
+    names.push("diff".clone())
+    names.push("log".clone())
+    names.push("rewind".clone())
+    names.push("sync_push".clone())
+    names.push("sync_pull".clone())
+    names.push("sync_merge".clone())
+    names.push("merge_commit".clone())
+    names.push("merge_abort".clone())
+    names.push("merge_take".clone())
+    return names
+}
+
+pub fn is_known_tool(name: str) -> bool {
+    let names = tool_names()
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Errors, hints, and bounded lists
+// ---------------------------------------------------------------------------
+
+priv fn opt_str(value: Option<str>) -> str {
+    if value is .Some(v) {
+        return v.clone()
+    }
+    return "".clone()
+}
+
+pub fn retryable_for(code: str) -> bool {
+    if code == "Busy" || code == "UnknownToken" || code == "MergeInProgress" {
+        return true
+    }
+    return false
+}
+
+pub fn hint_for(code: str) -> str {
+    if code == "UnknownToken" {
+        return "Re-read the file with safe_read_file and use current tokens.".clone()
+    }
+    if code == "MergeInProgress" {
+        return "Resolve and commit the pending merge, or abort it with merge_abort, before retrying.".clone()
+    }
+    if code == "Busy" {
+        return "Another bline operation is in progress; retry after it finishes.".clone()
+    }
+    if code == "InvalidArguments" {
+        return "Check the arguments against the tool's input schema.".clone()
+    }
+    if code == "InvalidPath" || code == "ReservedPath" || code == "PathUnsafe" {
+        return "Use a relative workspace path outside .bline and .git and avoid symlinks.".clone()
+    }
+    if code == "UntrustedAuthor" || code == "RevokedAuthor" || code == "UntrustedSender" {
+        return "Only the local identity or an operator-trusted, non-revoked author is allowed.".clone()
+    }
+    if code == "UntrustedRecipient" || code == "RevokedRecipient" {
+        return "Ask the operator to trust a non-revoked recipient key before syncing.".clone()
+    }
+    if code == "NoPendingMerge" {
+        return "Start a merge with sync_merge before using merge tools.".clone()
+    }
+    if code == "NotConflicted" {
+        return "Call merge_take only for an unresolved conflicted path reported by sync_merge.".clone()
+    }
+    if code == "AlreadyAtTarget" || code == "UpToDate" {
+        return "The workspace already matches the requested checkpoint or target.".clone()
+    }
+    return "".clone()
+}
+
+pub fn message_for(code: str) -> str {
+    if code == "UnknownToken" {
+        return "Restore refused: unknown or stale vault token.".clone()
+    }
+    if code == "MergeInProgress" {
+        return "A merge is pending; this operation is blocked.".clone()
+    }
+    if code == "Busy" {
+        return "The workspace store is busy.".clone()
+    }
+    if code == "InvalidArguments" {
+        return "Invalid tool arguments.".clone()
+    }
+    if code == "InvalidPath" || code == "ReservedPath" || code == "PathUnsafe" {
+        return "The requested path is not allowed.".clone()
+    }
+    if code == "UnknownTool" {
+        return "Unknown tool.".clone()
+    }
+    if code == "Internal" {
+        return "Operation failed.".clone()
+    }
+    let out = "Operation failed: ".clone()
+    out.push(code.clone())
+    return out
+}
+
+pub fn error_payload_json(code: str) -> str {
+    let payload = ErrorPayload {
+        code: code.clone(),
+        message: message_for(code.clone()),
+        retryable: retryable_for(code.clone()),
+        hint: hint_for(code.clone()),
+    }
+    return std.json.encode(payload)
+}
+
+pub fn error_outcome(code: str) -> Outcome {
+    return Outcome { payload_json: error_payload_json(code), is_error: true }
+}
+
+priv fn outcome_from_error(e: bline.engine.Error) -> Outcome {
+    let code = bline.engine.error_code(e)
+    return error_outcome(code)
+}
+
+priv fn truncate_strings(items: Vec<str>, max: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < items.len() && i < max {
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Argument decoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_args<T: std.Json>(raw: str) -> T fails { bline.engine.Error } {
+    let res = try {
+        let v: T = std.json.decode(raw)?
+        v
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail bline.engine.Error.InvalidArguments,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+priv fn need_store(root: str) -> bline.store.Store {
+    return bline.store.Store { workspace: root.clone() }
+}
+
+priv fn h_safe_read(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+    let args: PathArgs = decode_args<PathArgs>(args_json)?
+    let r = bline.engine.safe_read_file(store, args.path)?
+    let tokens = Vec.new<TokenJson>()
+    for t in r.tokens.clone() {
+        tokens.push(TokenJson { token: t.token.clone(), tag: t.tag.clone() })
+    }
+    let out = SafeReadJson { path: r.path, content: r.content, tokens: tokens, bytes: r.bytes }
+    return std.json.encode(out)
+}
+
+priv fn h_safe_write(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: WriteFileArgs = decode_args<WriteFileArgs>(args_json)?
+    let r = bline.engine.safe_write_file(store, args.path, args.content)?
+    let out = SafeWriteJson {
+        path: r.path, bytes: r.bytes, checkpoint: r.checkpoint,
+        tokens_restored: r.tokens_restored, changed: r.changed,
+    }
+    return std.json.encode(out)
+}
+
+priv fn h_safe_delete(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: PathArgs = decode_args<PathArgs>(args_json)?
+    let r = bline.engine.safe_delete_file(store, args.path)?
+    let out = SafeDeleteJson { path: r.path, deleted: r.deleted, bytes: r.bytes, checkpoint: r.checkpoint }
+    return std.json.encode(out)
+}
+
+priv fn h_mask_text(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+    let args: MaskTextArgs = decode_args<MaskTextArgs>(args_json)?
+    let lock = bline.engine.s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let vault = bline.engine.s_load_vault(store.clone())?
+    let terms = Vec.new<bline.mask.CustomTerm>()
+    if args.terms is .Some(list) {
+        for t in list {
+            terms.push(bline.mask.CustomTerm { label: t.label.clone(), value: t.value.clone() })
+        }
+    }
+    let res = try {
+        let r = bline.mask.mask_with_terms(args.text.clone(), vault.clone(), terms)?
+        r.clone()
+    }
+    let mr = match res {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e == bline.mask.Error.UnknownToken {
+                fail bline.engine.Error.UnknownToken
+            }
+            fail bline.engine.Error.InvalidArguments
+        },
+    }
+    bline.engine.s_save_vault(store, mr.vault.clone())?
+    let tokens = Vec.new<TokenJson>()
+    for b in mr.bindings.clone() {
+        tokens.push(TokenJson { token: b.token.clone(), tag: b.tag.clone() })
+    }
+    let out = MaskJson { masked: mr.masked, tokens: tokens, changed: mr.changed }
+    return std.json.encode(out)
+}
+
+priv fn h_scan_path(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+    let args: ScanArgs = decode_args<ScanArgs>(args_json)?
+    let config = bline.engine.s_load_config(store.clone())?
+    let prefix = if args.path is .Some(p) { p.clone() } else { "".clone() }
+    let whole = prefix.len() == 0u64 || prefix == "."
+    let mut_prefix = prefix.clone()
+    if !whole {
+        bline.engine.validate_rel(prefix.clone())?
+        let abs = bline.engine.ws_path(store.clone(), prefix.clone())
+        if bline.engine.fs_lstat_opt(abs) is .None {
+            fail bline.engine.Error.NotFound
+        }
+    } else {
+        mut_prefix = "".clone()
+    }
+    let scan = bline.engine.scan_workspace(store.clone(), true)?
+    let vault = bline.engine.s_load_vault(store.clone())?
+    let findings = Vec.new<ScanFindingJson>()
+    let mut_total = 0u64
+    let prefix_slash = mut_prefix.clone()
+    prefix_slash.push("/")
+    for e in scan.manifest.entries.clone() {
+        let matches = if whole {
+            true
+        } else if e.path == mut_prefix {
+            true
+        } else {
+            e.path.starts_with(prefix_slash.clone())
+        }
+        if !matches {
+            continue
+        }
+        let abs = bline.engine.ws_path(store.clone(), e.path.clone())
+        let bytes_res = try {
+            let b = bline.engine.fs_read_file(abs)?
+            b.clone()
+        }
+        let bytes = match bytes_res {
+            .Ok(b) => b,
+            .Err(_e) => continue,
+        }
+        if bytes.len() > config.limits.max_text_bytes {
+            continue
+        }
+        let tr: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+        let text = match tr {
+            .Ok(t) => t,
+            .Err(_e) => continue,
+        }
+        let scanned = bline.mask.scan_text(text.clone(), vault.clone())
+        mut_total += scanned.findings.len()
+        for f in scanned.findings.clone() {
+            if findings.len() < MAX_SCAN_FINDINGS {
+                findings.push(ScanFindingJson {
+                    path: e.path.clone(), line: f.line, column: f.column,
+                    tag: f.tag.clone(), preview: f.preview.clone(),
+                })
+            }
+        }
+    }
+    let truncated = mut_total > findings.len()
+    let out = ScanJson { hit: mut_total > 0u64, findings: findings, total: mut_total, truncated: truncated }
+    return std.json.encode(out)
+}
+
+priv fn h_checkpoint(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: CheckpointArgs = decode_args<CheckpointArgs>(args_json)?
+    let msg = opt_str(args.message)
+    let r = bline.engine.checkpoint(store, "agent:checkpoint".clone(), msg)?
+    let out = CheckpointJson {
+        checkpoint: r.id.clone(), head: r.id, parents: r.parents, kind: r.kind,
+        actor: r.actor, message: r.message, created_at_ms: r.created_at_ms,
+        files: r.files, added: r.added, modified: r.modified, deleted: r.deleted,
+        skipped_symlinks: r.skipped_symlinks, skipped_hardlinks: r.skipped_hardlinks,
+        skipped_oversize: r.skipped_oversize,
+    }
+    return std.json.encode(out)
+}
+
+priv fn h_status(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+    let _args: EmptyArgs = decode_args<EmptyArgs>(args_json)?
+    let r = bline.engine.status(store)?
+    let total_a = r.added.len()
+    let total_m = r.modified.len()
+    let total_d = r.deleted.len()
+    let added = truncate_strings(r.added, MAX_LIST_PREVIEW)
+    let modified = truncate_strings(r.modified, MAX_LIST_PREVIEW)
+    let deleted = truncate_strings(r.deleted, MAX_LIST_PREVIEW)
+    let truncated = total_a > added.len() || total_m > modified.len() || total_d > deleted.len()
+    let out = StatusJson {
+        head: opt_str(r.head), clean: r.clean, added: added, modified: modified, deleted: deleted,
+        total_added: total_a, total_modified: total_m, total_deleted: total_d,
+        files: r.files, merge_pending: r.merge_pending, local_key_id: r.local_key_id, truncated: truncated,
+    }
+    return std.json.encode(out)
+}
+
+priv fn h_diff(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: DiffArgs = decode_args<DiffArgs>(args_json)?
+    let r = bline.engine.diff_workspace(store, args.checkpoint)?
+    let entries = Vec.new<DiffEntryJson>()
+    for e in r.entries.clone() {
+        entries.push(DiffEntryJson { path: e.path.clone(), status: e.status.clone(), binary: e.binary, lines: e.lines.clone(), truncated: e.truncated })
+    }
+    let out = DiffJson { base: opt_str(r.base), live: r.live, entries: entries, truncated: r.truncated, total_entries: r.total_entries, bytes: r.bytes }
+    return std.json.encode(out)
+}
+
+priv fn h_log(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+    let args: LogArgs = decode_args<LogArgs>(args_json)?
+    let limit = if args.limit is .Some(v) { v } else { 20u64 }
+    let r = bline.engine.log(store, limit)?
+    let entries = Vec.new<LogEntryJson>()
+    for e in r.entries.clone() {
+        entries.push(LogEntryJson {
+            id: e.id.clone(), parents: e.parents.clone(), kind: e.kind.clone(), actor: e.actor.clone(), message: e.message.clone(),
+            created_at_ms: e.created_at_ms, manifest: e.manifest.clone(), files: e.files, trust: e.trust.clone(),
+        })
+    }
+    let out = LogJson { head: opt_str(r.head), entries: entries, total: r.total, truncated: r.truncated }
+    return std.json.encode(out)
+}
+
+priv fn h_rewind(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: RewindArgs = decode_args<RewindArgs>(args_json)?
+    let dry = if args.dry_run is .Some(v) { v } else { true }
+    let confirm = if args.confirm is .Some(v) { v } else { false }
+    let r = bline.engine.rewind(store, args.checkpoint, dry, confirm)?
+    let out = RewindJson {
+        target: r.target, dry_run: r.dry_run, executed: r.executed, head: opt_str(r.head),
+        pre_restore: opt_str(r.pre_restore), rewind: opt_str(r.rewind),
+        added: r.added, modified: r.modified, deleted: r.deleted, unchanged: r.unchanged,
+        writes: r.writes, deletes: r.deletes,
+    }
+    return std.json.encode(out)
+}
+
+priv fn h_sync_push(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bline.engine.Error } {
+    let args: SyncPushArgs = decode_args<SyncPushArgs>(args_json)?
+    let r = bline.engine.sync_push(store, args.remote, "agent:sync_push".clone())?
+    let recips = Vec.new<PushRecipientJson>()
+    for p in r.recipients.clone() {
+        let err_code = if p.error is .Some(e) { bline.engine.error_code(e) } else { "".clone() }
+        recips.push(PushRecipientJson {
+            recipient_key_id: p.recipient_key_id.clone(), status: p.status.clone(), bundle_id: opt_str(p.bundle_id.clone()),
+            checkpoints: p.checkpoints, objects: p.objects, error: err_code,
+        })
+    }
+    let out = SyncPushJson { remote: r.remote, head: opt_str(r.head), auto_sync: opt_str(r.auto_sync), recipients: recips }
+    return std.json.encode(out)
+}
+
+priv fn map_pull_reports(items: Vec<bline.engine.PullBundleReport>) -> Vec<PullReportJson> {
+    let out = Vec.new<PullReportJson>()
+    for r in items {
+        let code = if r.code is .Some(e) { bline.engine.error_code(e) } else { "".clone() }
+        out.push(PullReportJson {
+            bundle_id: r.bundle_id.clone(), status: r.status.clone(), code: code,
+            sender_key_id: opt_str(r.sender_key_id.clone()), head: opt_str(r.head.clone()),
+            checkpoints: r.checkpoints, objects: r.objects,
+        })
+    }
+    return out
+}
+
+priv fn h_sync_pull(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: SyncPullArgs = decode_args<SyncPullArgs>(args_json)?
+    let dry = if args.dry_run is .Some(v) { v } else { false }
+    let r = bline.engine.sync_pull(store, args.remote, dry)?
+    let peers = Vec.new<PeerJson>()
+    for p in r.peers.clone() {
+        peers.push(PeerJson { author_key_id: p.author_key_id.clone(), label: opt_str(p.label.clone()), tips: p.tips.clone(), relation: p.relation.clone() })
+    }
+    let out = SyncPullJson {
+        remote: r.remote, dry_run: r.dry_run, blocked: r.blocked,
+        imported: map_pull_reports(r.imported), rejected: map_pull_reports(r.rejected),
+        peers: peers, fast_forwarded: r.fast_forwarded,
+        fast_forward_target: opt_str(r.fast_forward_target), head: opt_str(r.head),
+    }
+    return std.json.encode(out)
+}
+
+priv fn h_sync_merge(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: SyncMergeArgs = decode_args<SyncMergeArgs>(args_json)?
+    let dry = if args.dry_run is .Some(v) { v } else { true }
+    let msg = opt_str(args.message)
+    let r = bline.engine.sync_merge(store, args.peer, args.checkpoint, dry, msg)?
+    let conflicts = Vec.new<ConflictPreviewJson>()
+    for c in r.conflicts.clone() {
+        conflicts.push(ConflictPreviewJson {
+            path: c.path.clone(), kind: c.kind.clone(), ours_present: c.ours_present,
+            theirs_present: c.theirs_present, preview: opt_str(c.preview.clone()),
+        })
+    }
+    let out = MergeJson {
+        status: r.status, dry_run: r.dry_run, target: r.target, base: opt_str(r.base),
+        head: opt_str(r.head), fast_forwarded: r.fast_forwarded, merged: r.merged,
+        clean: r.clean, auto_sync: opt_str(r.auto_sync), merge_checkpoint: opt_str(r.merge_checkpoint),
+        conflicts: conflicts, added: r.added, modified: r.modified, deleted: r.deleted,
+    }
+    return std.json.encode(out)
+}
+
+priv fn h_merge_take(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+    let args: MergeTakeArgs = decode_args<MergeTakeArgs>(args_json)?
+    let r = bline.engine.merge_take(store, args.path, args.side)?
+    let out = MergeTakeJson { path: r.path, side: r.side, deleted: r.deleted, bytes: r.bytes, remaining: r.remaining }
+    return std.json.encode(out)
+}
+
+priv fn h_merge_commit(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let args: MergeCommitArgs = decode_args<MergeCommitArgs>(args_json)?
+    let r = bline.engine.merge_commit(store, "agent:merge_commit".clone(), opt_str(args.message))?
+    let out = MergeCommitJson { checkpoint: r.checkpoint, head: r.head, files: r.files }
+    return std.json.encode(out)
+}
+
+priv fn h_merge_abort(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
+    let _args: EmptyArgs = decode_args<EmptyArgs>(args_json)?
+    let r = bline.engine.merge_abort(store)?
+    let out = MergeAbortJson {
+        head: opt_str(r.head), pre_restore: opt_str(r.pre_restore),
+        rewind: opt_str(r.rewind), already_restored: r.already_restored,
+    }
+    return std.json.encode(out)
+}
+
+priv fn dispatch_inner(store: bline.store.Store, tool: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bline.engine.Error } {
+    if tool == "safe_read_file" {
+        return h_safe_read(store, args_json)?
+    }
+    if tool == "safe_write_file" {
+        return h_safe_write(store, args_json)?
+    }
+    if tool == "safe_delete_file" {
+        return h_safe_delete(store, args_json)?
+    }
+    if tool == "mask_text" {
+        return h_mask_text(store, args_json)?
+    }
+    if tool == "scan_path" {
+        return h_scan_path(store, args_json)?
+    }
+    if tool == "checkpoint" {
+        return h_checkpoint(store, args_json)?
+    }
+    if tool == "status" {
+        return h_status(store, args_json)?
+    }
+    if tool == "diff" {
+        return h_diff(store, args_json)?
+    }
+    if tool == "log" {
+        return h_log(store, args_json)?
+    }
+    if tool == "rewind" {
+        return h_rewind(store, args_json)?
+    }
+    if tool == "sync_push" {
+        return h_sync_push(store, args_json)?
+    }
+    if tool == "sync_pull" {
+        return h_sync_pull(store, args_json)?
+    }
+    if tool == "sync_merge" {
+        return h_sync_merge(store, args_json)?
+    }
+    if tool == "merge_take" {
+        return h_merge_take(store, args_json)?
+    }
+    if tool == "merge_commit" {
+        return h_merge_commit(store, args_json)?
+    }
+    if tool == "merge_abort" {
+        return h_merge_abort(store, args_json)?
+    }
+    fail bline.engine.Error.InvalidArguments
+}
+
+pub fn dispatch(root: str, tool: str, args_json: str) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !is_known_tool(tool.clone()) {
+        return error_outcome("UnknownTool".clone())
+    }
+    let store = need_store(root)
+    let res = try {
+        let payload = dispatch_inner(store, tool, args_json)?
+        payload.clone()
+    }
+    return match res {
+        .Ok(payload) => Outcome { payload_json: payload, is_error: false },
+        .Err(e) => outcome_from_error(e),
+    }
+}
+

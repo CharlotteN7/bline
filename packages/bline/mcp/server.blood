@@ -1,0 +1,251 @@
+namespace bline.mcp;
+
+// ---------------------------------------------------------------------------
+// Agent playbook and tool catalog
+// ---------------------------------------------------------------------------
+
+pub fn playbook() -> str {
+    return "bline is a secret-aware workspace control plane for agents. Workflow: call safe_read_file before editing; it returns [TAG_n] tokens instead of raw secrets. Write only with safe_write_file (restores tokens locally and creates a restore point when needed) and delete with safe_delete_file. Call checkpoint at meaningful boundaries and before risky work. Inspect with status, diff, and log. Run rewind and sync_merge with their default dry_run:true first, then repeat with dry_run:false and confirm:true only after reviewing the plan. Never expect raw secrets; no tool returns them. Resolve merge conflicts with merge_take, merge_commit, or merge_abort. All tools use the fixed workspace root passed at startup."
+}
+
+priv fn schema_empty() -> str {
+    return "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+}
+
+priv fn schema_path() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path outside .bline and .git\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
+}
+
+priv fn schema_write_file() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path\"},\"content\":{\"type\":\"string\",\"description\":\"Masked UTF-8 file content; [TAG_n] tokens are restored locally\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}"
+}
+
+priv fn schema_mask_text() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Text to mask; bounded by max_text_bytes\"},\"terms\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"label\",\"value\"],\"additionalProperties\":false}}},\"required\":[\"text\"],\"additionalProperties\":false}"
+}
+
+priv fn schema_scan_path() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional workspace-relative file or directory prefix; defaults to the workspace root\"}},\"additionalProperties\":false}"
+}
+
+priv fn schema_checkpoint() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional bounded checkpoint message\"}},\"additionalProperties\":false}"
+}
+
+priv fn schema_diff() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"checkpoint\":{\"type\":\"string\",\"description\":\"Optional local or trusted checkpoint id; defaults to head\"}},\"additionalProperties\":false}"
+}
+
+priv fn schema_log() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum entries to return; defaults to 20\"}},\"additionalProperties\":false}"
+}
+
+priv fn schema_rewind() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true; false requires confirm:true\"},\"confirm\":{\"type\":\"boolean\",\"description\":\"Explicit confirmation for execution\"}},\"required\":[\"checkpoint\"],\"additionalProperties\":false}"
+}
+
+priv fn schema_sync_push() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\",\"description\":\"Operator-configured remote name\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
+}
+
+priv fn schema_sync_pull() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to false; true verifies without mutating store or workspace\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
+}
+
+priv fn schema_sync_merge() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"peer\":{\"type\":\"string\",\"description\":\"Trusted peer key id or label\"},\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id; provide exactly one of peer or checkpoint\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true\"},\"message\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+}
+
+priv fn schema_merge_commit() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional merge commit message\"}},\"additionalProperties\":false}"
+}
+
+priv fn schema_merge_take() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"ours\",\"theirs\"]}},\"required\":[\"path\",\"side\"],\"additionalProperties\":false}"
+}
+
+priv fn make_tool(
+    name: str,
+    description: str,
+    raw_schema: str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(raw_schema)?
+    let t = mcp.Tool.new(name.clone(), description.clone(), schema)
+    let annotated = t.with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(destructive),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(false),
+    })
+    return annotated
+}
+
+pub fn build_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let tools = Vec.new<mcp.Tool>()
+    tools.push(make_tool(
+        "safe_read_file",
+        "Read a UTF-8 workspace file as masked text. Secrets and PII become stable [TAG_n] tokens; raw values are never returned. Updates and persists the workspace vault. Rejects binary or oversized files, symlinks, .bline, and .git.",
+        schema_path(), false, false, true,
+    )?)
+    tools.push(make_tool(
+        "safe_write_file",
+        "Restore [TAG_n] tokens locally and atomically write a workspace file. Creates a signed safety checkpoint first when the workspace differs from head. Unknown tokens fail before any write. Returns metadata only, never content.",
+        schema_write_file(), false, true, false,
+    )?)
+    tools.push(make_tool(
+        "safe_delete_file",
+        "Delete a regular workspace file after creating a signed safety checkpoint when the workspace differs from head. Returns metadata only. Never deletes .bline or .git paths.",
+        schema_path(), false, true, false,
+    )?)
+    tools.push(make_tool(
+        "mask_text",
+        "Mask secrets and PII in supplied text using the workspace vault. Optionally register custom terms {label,value}; labels are uppercase [A-Z][A-Z0-9]{0,15} and values are bounded. Persists token mappings; never returns raw values.",
+        schema_mask_text(), false, false, true,
+    )?)
+    tools.push(make_tool(
+        "scan_path",
+        "Non-mutating secret/PII scan of a workspace file or directory prefix (default: whole workspace). Returns findings with path, line, column, tag, and redacted previews only, plus hit, total, and truncated flags. Never modifies the vault.",
+        schema_scan_path(), true, false, true,
+    )?)
+    tools.push(make_tool(
+        "checkpoint",
+        "Create a signed whole-workspace checkpoint from the live working tree, including out-of-band shell edits. Fails MergeInProgress while a merge is pending. Returns id, head, counts, and skip metadata.",
+        schema_checkpoint(), false, false, false,
+    )?)
+    tools.push(make_tool(
+        "status",
+        "Compare the live workspace to head. Read-only: reports clean/dirty state, added/modified/deleted path previews, tracked file count, skip counts, merge_pending, and local key id. May refresh disposable scan cache.",
+        schema_empty(), true, false, true,
+    )?)
+    tools.push(make_tool(
+        "diff",
+        "Return a masked, bounded entry-level diff between head (or a local/trusted checkpoint) and the live workspace. Persists any new vault token mappings. Binary files report metadata without content; truncated and total_entries bound output.",
+        schema_diff(), false, false, true,
+    )?)
+    tools.push(make_tool(
+        "log",
+        "Read-only newest-first first-parent checkpoint log with signature and trust classification (local/trusted/revoked/untrusted/invalid), bounded by limit (default 20).",
+        schema_log(), true, false, true,
+    )?)
+    tools.push(make_tool(
+        "rewind",
+        "Plan or restore the live workspace to a local or trusted, validly signed checkpoint. dry_run defaults to true; execution requires dry_run:false and confirm:true. Appends pre_restore and rewind checkpoints, restores tombstones, and leaves .bline/.git/ignored files untouched.",
+        schema_rewind(), false, true, false,
+    )?)
+    tools.push(make_tool(
+        "sync_push",
+        "Publish encrypted, signed bundles of missing checkpoints and objects from head to every trusted recipient of an operator-configured remote. Creates an auto_sync checkpoint when the workspace is dirty; fails MergeInProgress. Idempotent via delivery ledger.",
+        schema_sync_push(), false, false, true,
+    )?)
+    tools.push(make_tool(
+        "sync_pull",
+        "Verify unprocessed bundles from a remote inbox, install accepted bundles atomically, and fast-forward only when the workspace is clean and history is linear. dry_run:true verifies and reports with zero writes. Rejections are per-bundle and install nothing.",
+        schema_sync_pull(), false, true, false,
+    )?)
+    tools.push(make_tool(
+        "sync_merge",
+        "Merge a trusted peer or checkpoint into the current workspace. dry_run defaults to true. Fast-forwards when safe; otherwise performs a three-way merge using the unique merge base. Clean merges create a signed merge checkpoint; conflicts materialize markers and merge state without advancing head.",
+        schema_sync_merge(), false, true, false,
+    )?)
+    tools.push(make_tool(
+        "merge_commit",
+        "Create a signed merge checkpoint over the live workspace with parents [head, target] and clear pending merge state. Requires a pending merge; fails NoPendingMerge otherwise. Returns metadata only.",
+        schema_merge_commit(), false, false, false,
+    )?)
+    tools.push(make_tool(
+        "merge_abort",
+        "Abort a pending merge: clear merge state and restore the pre-merge state via append-only pre_restore and rewind checkpoints. Fails NoPendingMerge when no merge is pending.",
+        schema_empty(), false, true, false,
+    )?)
+    tools.push(make_tool(
+        "merge_take",
+        "Resolve one conflicted path in a pending merge with side ours or theirs by writing that side locally (or deleting when that side deleted the file). Marks the conflict resolved and advances no head. Returns metadata only.",
+        schema_merge_take(), false, true, false,
+    )?)
+    return tools
+}
+
+// ---------------------------------------------------------------------------
+// Server loop
+// ---------------------------------------------------------------------------
+
+pub fn run_server(root: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let store = bline.store.Store { workspace: root.clone() }
+    let startup = try {
+        let cfg = bline.engine.s_load_config(store.clone())?
+        cfg.clone()
+    }
+    match startup {
+        .Ok(_cfg) => (),
+        .Err(_e) => {
+            std.sys.Stdio.eprintln("bline: workspace is not initialized or has an invalid config")
+            return 1u8
+        },
+    }
+    let tools_res = try {
+        let t = build_tools()?
+        t.clone()
+    }
+    let tools = match tools_res {
+        .Ok(t) => t,
+        .Err(_e) => {
+            std.sys.Stdio.eprintln("bline: failed to build tool catalog")
+            return 1u8
+        },
+    }
+    let catalog_res = try {
+        let c = mcp.Catalog.new(tools: tools)?
+        c
+    }
+    let catalog = match catalog_res {
+        .Ok(c) => c,
+        .Err(_e) => {
+            std.sys.Stdio.eprintln("bline: failed to build tool catalog")
+            return 1u8
+        },
+    }
+    let config = mcp.Session.Config.new("bline".clone(), SERVER_VERSION.clone())
+    config.instructions = .Some(playbook())
+    let session_res = try {
+        let s = mcp.Session.new(config, catalog)?
+        s
+    }
+    let mut_session = match session_res {
+        .Ok(s) => s,
+        .Err(_e) => {
+            std.sys.Stdio.eprintln("bline: failed to start MCP session")
+            return 1u8
+        },
+    }
+    let runner = mcp.stdio.Runner.new()
+    while true {
+        let next_res = try {
+            let ev = runner.next(mut mut_session)?
+            ev
+        }
+        let ev_opt = match next_res {
+            .Ok(e) => e,
+            .Err(_e) => {
+                std.sys.Stdio.eprintln("bline: MCP transport error")
+                return 1u8
+            },
+        }
+        let .Some(event) = ev_opt else { break }
+        match move event {
+            .CallTool(call) => {
+                let out = dispatch(root.clone(), call.name.clone(), call.arguments_raw.clone())
+                let result = if out.is_error {
+                    mcp.Tool.Result.error(out.payload_json.clone())
+                } else {
+                    mcp.Tool.Result.text(out.payload_json.clone())
+                }
+                let _ = mut_session.reply_tool(call.id, move result)
+            }
+            _ => (),
+        }
+    }
+    return 0u8
+}
