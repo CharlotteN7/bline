@@ -1,6 +1,769 @@
-namespace bline.identity
+namespace bline.identity;
 
-/// CP0 skeleton marker; replaced by the identity core in CP2.
+// ---------------------------------------------------------------------------
+// Constants and errors
+// ---------------------------------------------------------------------------
+
+pub const SIGNING_KEY_BYTES: u64 = 32u64;
+pub const ENCRYPTION_KEY_BYTES: u64 = 32u64;
+pub const SIGNATURE_BYTES: u64 = 64u64;
+pub const NONCE_BYTES: u64 = 12u64;
+pub const AEAD_TAG_BYTES: u64 = 16u64;
+pub const MAX_LABEL_BYTES: u64 = 64u64;
+pub const IDENTITY_VERSION: u64 = 1u64;
+pub const KEY_DOMAIN_ID: str = "bline.key.v1";
+pub const BUNDLE_KEY_INFO: str = "bline.bundle.key.v1";
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidKey,
+    InvalidKeyId,
+    InvalidHex,
+    InvalidSignature,
+    InvalidAuthor,
+    InvalidRecord,
+    InvalidTrust,
+    DuplicateLabel,
+    DuplicateKey,
+    UnknownKey,
+    AlreadyRevoked,
+    InvalidRecipient,
+    SealFailed,
+    OpenFailed,
+    KeyDerivationFailed,
+    SharedSecretFailed,
+}
+
+// ---------------------------------------------------------------------------
+// Key id and byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn domain_hash(domain: str, tail: [u8]) -> [u8; 32] {
+    let buf = std.bytes.of_str(domain)
+    buf.push(0u8)
+    let i = 0u64
+    while i < tail.len() {
+        buf.push(tail[i])
+        i += 1u64
+    }
+    return std.hash.blake3(buf)
+}
+
+priv fn is_zero32(bytes: [u8; 32]) -> bool {
+    let i = 0u64
+    while i < 32u64 {
+        if bytes[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn copy32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    return out
+}
+
+/// Key id fingerprint for a 32-byte Ed25519 public key.
+pub fn key_id_for_signing_public(signing_public: [u8; 32]) -> str {
+    return bline.snapshot.hex_encode(domain_hash(KEY_DOMAIN_ID, signing_public))
+}
+
+/// Key id fingerprint for a 64-char lowercase hex Ed25519 public key.
+pub fn signing_key_id(signing_public_hex: str) -> Option<str> {
+    if !bline.snapshot.is_lower_hex(signing_public_hex, 64u64) {
+        return .None
+    }
+    let decoded = bline.snapshot.hex_decode(signing_public_hex)
+    let .Some(bytes) = decoded else {
+        return .None
+    }
+    if bytes.len() != 32u64 {
+        return .None
+    }
+    return .Some(key_id_for_signing_public(copy32(bytes)))
+}
+
+// ---------------------------------------------------------------------------
+// Public identity records and local secret records
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct IdentityPublic {
+    pub key_id: str,
+    pub signing_key: str,
+    pub encryption_key: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct IdentityPublicWire {
+    priv encryption_key: str,
+    priv key_id: str,
+    priv signing_key: str,
+}
+
+/// Local key material. Deliberately has no Show/Json derive; private seeds are
+/// reachable only through explicit signing/wrapping helpers and the local
+/// secret-record encoder.
+pub struct IdentityRecord {
+    pub public: IdentityPublic,
+    priv signing_seed: [u8; 32],
+    priv encryption_secret: [u8; 32],
+}
+
+@derive(Eq, Show, std.Json)
+priv struct IdentitySecretWire {
+    priv encryption_secret: str,
+    priv signing_seed: str,
+    priv version: u64,
+}
+
+/// Derives public keys and key id from explicit 32-byte entropy seeds.
+pub fn identity_from_seeds(signing_seed: [u8; 32], encryption_secret: [u8; 32]) -> IdentityRecord {
+    let signing_public = std.crypto.ed25519_public(signing_seed)
+    let encryption_public = std.crypto.x25519_public(encryption_secret)
+    let key_id = key_id_for_signing_public(signing_public)
+    return IdentityRecord {
+        public: IdentityPublic {
+            key_id: key_id,
+            signing_key: bline.snapshot.hex_encode(signing_public),
+            encryption_key: bline.snapshot.hex_encode(encryption_public),
+        },
+        signing_seed: signing_seed,
+        encryption_secret: encryption_secret,
+    }
+}
+
+/// Validates hex lengths, key-id fingerprint, and non-degenerate encryption key.
+pub fn validate_public_identity(id: IdentityPublic) -> Option<Error> {
+    if !bline.snapshot.is_lower_hex(id.key_id, 64u64) {
+        return .Some(Error.InvalidKeyId)
+    }
+    if !bline.snapshot.is_lower_hex(id.signing_key, 64u64) ||
+        !bline.snapshot.is_lower_hex(id.encryption_key, 64u64) {
+        return .Some(Error.InvalidKey)
+    }
+    let expected = signing_key_id(id.signing_key)
+    let .Some(exp) = expected else {
+        return .Some(Error.InvalidKeyId)
+    }
+    if exp != id.key_id {
+        return .Some(Error.InvalidKeyId)
+    }
+    let sk = bline.snapshot.hex_decode(id.signing_key)
+    let .Some(skb) = sk else {
+        return .Some(Error.InvalidKey)
+    }
+    let ek = bline.snapshot.hex_decode(id.encryption_key)
+    let .Some(ekb) = ek else {
+        return .Some(Error.InvalidKey)
+    }
+    if skb.len() != 32u64 || ekb.len() != 32u64 {
+        return .Some(Error.InvalidKey)
+    }
+    let ek_bytes = copy32(ekb)
+    if is_zero32(ek_bytes) {
+        return .Some(Error.InvalidKey)
+    }
+    return .None
+}
+
+/// Re-derives public keys from the private seeds and compares everything.
+pub fn validate_identity_record(record: IdentityRecord) -> Option<Error> {
+    let expected = identity_from_seeds(record.signing_seed, record.encryption_secret)
+    if expected.public.key_id != record.public.key_id ||
+        expected.public.signing_key != record.public.signing_key ||
+        expected.public.encryption_key != record.public.encryption_key {
+        return .Some(Error.InvalidRecord)
+    }
+    return validate_public_identity(record.public)
+}
+
+/// Canonical JSON of a public identity: `{encryption_key,key_id,signing_key}`.
+pub fn encode_public_identity(id: IdentityPublic) -> str fails { Error } {
+    if validate_public_identity(id.clone()) is .Some(err) {
+        fail err
+    }
+    return std.json.encode(IdentityPublicWire {
+        encryption_key: id.encryption_key.clone(),
+        key_id: id.key_id.clone(),
+        signing_key: id.signing_key.clone(),
+    })
+}
+
+/// Decodes canonical public identity JSON; rejects non-canonical input.
+pub fn decode_public_identity(text: str) -> IdentityPublic fails { Error } {
+    let wire: IdentityPublicWire = try {
+        std.json.decode(text)?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidRecord }
+    }
+    let id = IdentityPublic {
+        key_id: wire.key_id.clone(),
+        signing_key: wire.signing_key.clone(),
+        encryption_key: wire.encryption_key.clone(),
+    }
+    if validate_public_identity(id.clone()) is .Some(err) {
+        fail err
+    }
+    if encode_public_identity(id.clone())? != text {
+        fail Error.InvalidRecord
+    }
+    return id
+}
+
+/// Local secret-record JSON for `.bline/keys/identity.json` (owner-only file).
+/// This is the only serializer that emits private seeds.
+pub fn encode_identity_secret(record: IdentityRecord) -> str fails { Error } {
+    if validate_identity_record(record.clone()) is .Some(err) {
+        fail err
+    }
+    let wire = IdentitySecretWire {
+        encryption_secret: bline.snapshot.hex_encode(record.encryption_secret),
+        signing_seed: bline.snapshot.hex_encode(record.signing_seed),
+        version: IDENTITY_VERSION,
+    }
+    return std.json.encode(wire)
+}
+
+/// Decodes the local secret record, rebuilds public keys, and validates them.
+pub fn decode_identity_secret(text: str) -> IdentityRecord fails { Error } {
+    let wire: IdentitySecretWire = try {
+        std.json.decode(text)?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidRecord }
+    }
+    if wire.version != IDENTITY_VERSION {
+        fail Error.InvalidRecord
+    }
+    if !bline.snapshot.is_lower_hex(wire.signing_seed, 64u64) ||
+        !bline.snapshot.is_lower_hex(wire.encryption_secret, 64u64) {
+        fail Error.InvalidHex
+    }
+    let seed_opt = bline.snapshot.hex_decode(wire.signing_seed)
+    let enc_opt = bline.snapshot.hex_decode(wire.encryption_secret)
+    let .Some(seed_bytes) = seed_opt else {
+        fail Error.InvalidHex
+    }
+    let .Some(enc_bytes) = enc_opt else {
+        fail Error.InvalidHex
+    }
+    if seed_bytes.len() != 32u64 || enc_bytes.len() != 32u64 {
+        fail Error.InvalidKey
+    }
+    let record = identity_from_seeds(copy32(seed_bytes), copy32(enc_bytes))
+    if encode_identity_secret(record.clone())? != text {
+        fail Error.InvalidRecord
+    }
+    return record
+}
+
+/// Raw Ed25519 signature (64 bytes) over `message` using the record seed.
+pub fn sign_bytes(record: IdentityRecord, message: [u8]) -> [u8; 64] fails { Error } {
+    if validate_identity_record(record.clone()) is .Some(err) {
+        fail err
+    }
+    return std.crypto.ed25519_sign_bytes(record.signing_seed, message)
+}
+
+/// Verifies a hex Ed25519 signature; malformed hex or keys return false.
+pub fn verify_bytes(signing_public_hex: str, message: [u8], signature_hex: str) -> bool {
+    if !bline.snapshot.is_lower_hex(signing_public_hex, 64u64) ||
+        !bline.snapshot.is_lower_hex(signature_hex, 128u64) {
+        return false
+    }
+    let pk_opt = bline.snapshot.hex_decode(signing_public_hex)
+    let sig_opt = bline.snapshot.hex_decode(signature_hex)
+    let .Some(pk_bytes) = pk_opt else {
+        return false
+    }
+    let .Some(sig_bytes) = sig_opt else {
+        return false
+    }
+    if pk_bytes.len() != 32u64 || sig_bytes.len() != 64u64 {
+        return false
+    }
+    return std.crypto.ed25519_verify_bytes(copy32(pk_bytes), message, sig_bytes) is .Valid
+}
+
+// ---------------------------------------------------------------------------
+// Signed checkpoint helpers (domain separation and payload validation come
+// from bline.snapshot; Ed25519 comes from std.crypto)
+// ---------------------------------------------------------------------------
+
+/// Signs a validated checkpoint payload whose author matches `record`.
+pub fn sign_checkpoint(record: IdentityRecord, payload: bline.snapshot.CheckpointPayload) -> bline.snapshot.SignedCheckpoint fails { Error } {
+    if validate_identity_record(record.clone()) is .Some(err) {
+        fail err
+    }
+    if payload.author.key_id != record.public.key_id ||
+        payload.author.signing_key != record.public.signing_key {
+        fail Error.InvalidAuthor
+    }
+    let signing_bytes_opt = try {
+        let bytes = bline.snapshot.checkpoint_signing_bytes(payload.clone())?
+        bytes.clone()
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidRecord }
+    }
+    let signing_bytes = signing_bytes_opt
+    let sig = std.crypto.ed25519_sign_bytes(record.signing_seed, signing_bytes)
+    return bline.snapshot.SignedCheckpoint {
+        payload: payload.clone(),
+        signature: bline.snapshot.hex_encode(sig),
+    }
+}
+
+/// True only when author key id, canonical id/signing bytes, and Ed25519
+/// signature all verify under the payload's own author key.
+pub fn verify_checkpoint(sc: bline.snapshot.SignedCheckpoint) -> bool {
+    let payload = sc.payload.clone()
+    if bline.snapshot.validate_checkpoint_payload(payload.clone()) is .Some(_err) {
+        return false
+    }
+    let key_opt = bline.snapshot.signing_key_id(payload.author.signing_key)
+    let .Some(kid) = key_opt else {
+        return false
+    }
+    if kid != payload.author.key_id {
+        return false
+    }
+    let signing_bytes = bline.snapshot.checkpoint_signing_bytes(payload.clone()) ?? Vec.new<u8>()
+    if signing_bytes.len() == 0u64 {
+        return false
+    }
+    return verify_bytes(payload.author.signing_key, signing_bytes, sc.signature)
+}
+
+/// Verifies a signed checkpoint and returns its canonical id, failing closed.
+pub fn require_verified_checkpoint_id(sc: bline.snapshot.SignedCheckpoint) -> str fails { Error } {
+    if !verify_checkpoint(sc.clone()) {
+        fail Error.InvalidSignature
+    }
+    let id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
+    if id_opt.len() == 0u64 {
+        fail Error.InvalidSignature
+    }
+    return id_opt
+}
+
+// ---------------------------------------------------------------------------
+// Trust anchors and trust store (pure, operator-populated inputs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, Ord)
+pub enum TrustStatus {
+    Trusted,
+    Revoked,
+}
+
+pub fn trust_status_wire(status: TrustStatus) -> str {
+    if status == TrustStatus.Trusted {
+        return "trusted"
+    }
+    return "revoked"
+}
+
+pub fn parse_trust_status(wire: str) -> Option<TrustStatus> {
+    if wire == "trusted" {
+        return .Some(TrustStatus.Trusted)
+    }
+    if wire == "revoked" {
+        return .Some(TrustStatus.Revoked)
+    }
+    return .None
+}
+
+@derive(Eq, Show, Ord)
+pub struct TrustAnchor {
+    pub key_id: str,
+    pub signing_key: str,
+    pub encryption_key: str,
+    pub label: str,
+    pub status: TrustStatus,
+    pub added_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub struct TrustStore {
+    pub anchors: Vec<TrustAnchor>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TrustAnchorWire {
+    priv added_at_ms: u64,
+    priv encryption_key: str,
+    priv key_id: str,
+    priv label: str,
+    priv revoked_at_ms: Option<u64>,
+    priv signing_key: str,
+    priv status: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TrustStoreWire {
+    priv anchors: Vec<TrustAnchorWire>,
+    priv version: u64,
+}
+
+priv fn valid_label(label: str) -> bool {
+    if label.len() == 0u64 || label.len() > MAX_LABEL_BYTES {
+        return false
+    }
+    let i = 0u64
+    while i < label.len() {
+        let c = label.byte(i)
+        if c < 32u8 || c == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    return label == label.trim()
+}
+
+/// Validates one trust anchor: key binding, label, and status/timestamp shape.
+pub fn validate_trust_anchor(anchor: TrustAnchor) -> Option<Error> {
+    let id = IdentityPublic {
+        key_id: anchor.key_id.clone(),
+        signing_key: anchor.signing_key.clone(),
+        encryption_key: anchor.encryption_key.clone(),
+    }
+    if validate_public_identity(id) is .Some(err) {
+        return .Some(err)
+    }
+    if !valid_label(anchor.label) {
+        return .Some(Error.InvalidTrust)
+    }
+    if anchor.status == TrustStatus.Trusted {
+        if anchor.revoked_at_ms != .None {
+            return .Some(Error.InvalidTrust)
+        }
+    } else {
+        if anchor.revoked_at_ms is .None {
+            return .Some(Error.InvalidTrust)
+        }
+        let .Some(ts) = anchor.revoked_at_ms else {
+            return .Some(Error.InvalidTrust)
+        }
+        if ts < anchor.added_at_ms {
+            return .Some(Error.InvalidTrust)
+        }
+    }
+    return .None
+}
+
+pub fn TrustStore.empty() -> TrustStore {
+    return TrustStore { anchors: Vec.new<TrustAnchor>() }
+}
+
+/// Validates version, strict key-id order, unique key ids/labels, and anchors.
+pub fn validate_trust_store(store: TrustStore) -> Option<Error> {
+    let i = 0u64
+    while i < store.anchors.len() {
+        let a = store.anchors[i]
+        if validate_trust_anchor(a.clone()) is .Some(err) {
+            return .Some(err)
+        }
+        if i > 0u64 {
+            let prev = store.anchors[i - 1u64]
+            if prev.key_id == a.key_id {
+                return .Some(Error.DuplicateKey)
+            }
+            if prev.key_id > a.key_id {
+                return .Some(Error.InvalidTrust)
+            }
+            if prev.label == a.label {
+                return .Some(Error.DuplicateLabel)
+            }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Adds a new trusted anchor. Revoked anchors and labels are never reused.
+pub fn trust_add(store: TrustStore, anchor: TrustAnchor) -> TrustStore fails { Error } {
+    if validate_trust_store(store.clone()) is .Some(err) {
+        fail err
+    }
+    if anchor.status != TrustStatus.Trusted || anchor.revoked_at_ms != .None {
+        fail Error.InvalidTrust
+    }
+    if validate_trust_anchor(anchor.clone()) is .Some(err) {
+        fail err
+    }
+    for existing in store.anchors {
+        if existing.key_id == anchor.key_id {
+            fail Error.DuplicateKey
+        }
+        if existing.label == anchor.label {
+            fail Error.DuplicateLabel
+        }
+    }
+    let next = store.clone()
+    next.anchors.push(anchor.clone())
+    next.anchors.sort()
+    return next
+}
+
+/// Revokes an existing trusted anchor, retaining revocation time in place.
+pub fn trust_revoke(store: TrustStore, key_id: str, now_ms: u64) -> TrustStore fails { Error } {
+    if validate_trust_store(store.clone()) is .Some(err) {
+        fail err
+    }
+    let out = Vec.with_capacity<TrustAnchor>(store.anchors.len())
+    let found = false
+    for a in store.anchors {
+        if a.key_id == key_id {
+            found = true
+            if a.status == TrustStatus.Revoked {
+                fail Error.AlreadyRevoked
+            }
+            if now_ms < a.added_at_ms {
+                fail Error.InvalidTrust
+            }
+            out.push(TrustAnchor {
+                key_id: a.key_id.clone(),
+                signing_key: a.signing_key.clone(),
+                encryption_key: a.encryption_key.clone(),
+                label: a.label.clone(),
+                status: TrustStatus.Revoked,
+                added_at_ms: a.added_at_ms,
+                revoked_at_ms: .Some(now_ms),
+            })
+        } else {
+            out.push(a.clone())
+        }
+    }
+    if !found {
+        fail Error.UnknownKey
+    }
+    return TrustStore { anchors: out }
+}
+
+pub fn trust_lookup(store: TrustStore, key_id: str) -> Option<TrustAnchor> {
+    let i = 0u64
+    while i < store.anchors.len() {
+        if store.anchors[i].key_id == key_id {
+            return .Some(store.anchors[i].clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// True only for a valid anchor with status trusted.
+pub fn trust_is_trusted(store: TrustStore, key_id: str) -> bool {
+    let found = trust_lookup(store.clone(), key_id.clone())
+    let .Some(anchor) = found else {
+        return false
+    }
+    if validate_trust_anchor(anchor.clone()) is .Some(_err) {
+        return false
+    }
+    return anchor.status == TrustStatus.Trusted
+}
+
+/// Encryption public key for a trusted, non-revoked anchor.
+pub fn trust_encryption_key(store: TrustStore, key_id: str) -> Option<str> {
+    if !trust_is_trusted(store.clone(), key_id.clone()) {
+        return .None
+    }
+    let found = trust_lookup(store, key_id)
+    let .Some(anchor) = found else {
+        return .None
+    }
+    return .Some(anchor.encryption_key.clone())
+}
+
+/// Public identity for a trusted, non-revoked anchor.
+pub fn trust_identity(store: TrustStore, key_id: str) -> Option<IdentityPublic> {
+    if !trust_is_trusted(store.clone(), key_id.clone()) {
+        return .None
+    }
+    let found = trust_lookup(store, key_id)
+    let .Some(a) = found else {
+        return .None
+    }
+    return .Some(IdentityPublic {
+        key_id: a.key_id.clone(),
+        signing_key: a.signing_key.clone(),
+        encryption_key: a.encryption_key.clone(),
+    })
+}
+
+pub fn encode_trust_store(store: TrustStore) -> str fails { Error } {
+    if validate_trust_store(store.clone()) is .Some(err) {
+        fail err
+    }
+    let wires = Vec.with_capacity<TrustAnchorWire>(store.anchors.len())
+    for a in store.anchors {
+        wires.push(TrustAnchorWire {
+            added_at_ms: a.added_at_ms,
+            encryption_key: a.encryption_key.clone(),
+            key_id: a.key_id.clone(),
+            label: a.label.clone(),
+            revoked_at_ms: a.revoked_at_ms,
+            signing_key: a.signing_key.clone(),
+            status: trust_status_wire(a.status).clone(),
+        })
+    }
+    return std.json.encode(TrustStoreWire { anchors: wires, version: IDENTITY_VERSION })
+}
+
+pub fn decode_trust_store(text: str) -> TrustStore fails { Error } {
+    let wire: TrustStoreWire = try {
+        std.json.decode(text)?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidTrust }
+    }
+    if wire.version != IDENTITY_VERSION {
+        fail Error.InvalidTrust
+    }
+    let anchors = Vec.with_capacity<TrustAnchor>(wire.anchors.len())
+    for w in wire.anchors {
+        let st_opt = parse_trust_status(w.status)
+        let .Some(st) = st_opt else {
+            fail Error.InvalidTrust
+        }
+        anchors.push(TrustAnchor {
+            key_id: w.key_id.clone(),
+            signing_key: w.signing_key.clone(),
+            encryption_key: w.encryption_key.clone(),
+            label: w.label.clone(),
+            status: st,
+            added_at_ms: w.added_at_ms,
+            revoked_at_ms: w.revoked_at_ms,
+        })
+    }
+    let store = TrustStore { anchors: anchors }
+    if validate_trust_store(store.clone()) is .Some(err) {
+        fail err
+    }
+    if encode_trust_store(store.clone())? != text {
+        fail Error.InvalidTrust
+    }
+    return store
+}
+
+// ---------------------------------------------------------------------------
+// X25519 wrapping, HKDF-SHA256 derivation, and ChaCha20-Poly1305 helpers
+// ---------------------------------------------------------------------------
+
+/// X25519 shared secret; rejects low-order inputs and crypto failures.
+pub fn x25519_shared_secret(secret: [u8; 32], peer_public: [u8; 32]) -> [u8; 32] fails { Error } {
+    let result = try {
+        let shared = std.crypto.x25519_shared(secret, peer_public)?
+        copy32(shared)
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.SharedSecretFailed }
+    }
+    return result
+}
+
+/// HKDF-SHA256 wrap key: salt = ephemeral_pk || recipient_pk,
+/// ikm = X25519 shared secret, info = "bline.bundle.key.v1", len = 32.
+pub fn derive_wrap_key(ephemeral_public: [u8; 32], recipient_public: [u8; 32], shared: [u8; 32]) -> [u8; 32] fails { Error } {
+    let salt = std.bytes.Bytes.with_capacity(64u64)
+    let i = 0u64
+    while i < 32u64 {
+        salt.push_byte(ephemeral_public[i])
+        i += 1u64
+    }
+    let j = 0u64
+    while j < 32u64 {
+        salt.push_byte(recipient_public[j])
+        j += 1u64
+    }
+    let info = std.bytes.of_str(BUNDLE_KEY_INFO)
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared)
+    let okm = std.crypto.hkdf_sha256_expand(prk, info.view_of(), 32u64) ?? Vec.new<u8>()
+    if okm.len() != 32u64 {
+        fail Error.KeyDerivationFailed
+    }
+    return copy32(okm)
+}
+
+/// ChaCha20-Poly1305 seal with explicit 32-byte key and 12-byte nonce.
+/// Output is ciphertext || 16-byte tag. AAD is authenticated.
+pub fn seal_aead(key: [u8; 32], nonce: [u8; 12], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { Error } {
+    let sealed = std.bytes.Bytes.new()
+    let ok = try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad, plaintext, mut sealed)?
+        true
+    } catch {
+        e => { let _shown = std.text.show(e); false }
+    }
+    if !ok {
+        fail Error.SealFailed
+    }
+    let out = Vec.with_capacity<u8>(sealed.len())
+    let i = 0u64
+    while i < sealed.len() {
+        out.push(sealed.view_of()[i])
+        i += 1u64
+    }
+    return out
+}
+
+/// ChaCha20-Poly1305 open. Wrong key, nonce, AAD, or modified bytes fail with
+/// OpenFailed and never return partial plaintext.
+pub fn open_aead(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let opened = std.bytes.Bytes.new()
+    let ok = try {
+        std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut opened)?
+        true
+    } catch {
+        e => { let _shown = std.text.show(e); false }
+    }
+    if !ok {
+        fail Error.OpenFailed
+    }
+    let out = Vec.with_capacity<u8>(opened.len())
+    let i = 0u64
+    while i < opened.len() {
+        out.push(opened.view_of()[i])
+        i += 1u64
+    }
+    return out
+}
+
+/// Seals a 32-byte content key to a recipient public key under an ephemeral
+/// secret. Returns wrapped key bytes (48 bytes). Callers publish the ephemeral
+/// public key and nonce alongside the wrapped key.
+pub fn wrap_key(ephemeral_secret: [u8; 32], recipient_public: [u8; 32], nonce: [u8; 12], aad: [u8], key_to_wrap: [u8; 32]) -> Vec<u8> fails { Error } {
+    let ephemeral_public = std.crypto.x25519_public(ephemeral_secret)
+    let shared = x25519_shared_secret(ephemeral_secret, recipient_public)?
+    let wrap_key_bytes = derive_wrap_key(ephemeral_public, recipient_public, shared)?
+    return seal_aead(wrap_key_bytes, nonce, aad, key_to_wrap)?
+}
+
+/// Opens a wrapped 32-byte content key with the recipient secret. Must be
+/// given the same ephemeral public key, nonce, and AAD used to wrap.
+pub fn unwrap_key(
+    recipient_secret: [u8; 32],
+    recipient_public: [u8; 32],
+    ephemeral_public: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    wrapped: [u8],
+) -> [u8; 32] fails { Error } {
+    let shared = x25519_shared_secret(recipient_secret, ephemeral_public)?
+    let wrap_key_bytes = derive_wrap_key(ephemeral_public, recipient_public, shared)?
+    let opened = open_aead(wrap_key_bytes, nonce, aad, wrapped)?
+    if opened.len() != 32u64 {
+        fail Error.InvalidRecipient
+    }
+    return copy32(opened)
+}
+
 pub fn core_ready() -> bool {
-    true
+    return true
 }

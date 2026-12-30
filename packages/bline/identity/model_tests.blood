@@ -1,0 +1,497 @@
+namespace bline.identity;
+
+// ---------------------------------------------------------------------------
+// Shared helpers for finite identity/signing/trust models
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum IdBug {
+    None,
+    TrustUnknown,
+    TrustRevoked,
+    AcceptTampered,
+    DropAuthorBinding,
+}
+
+priv fn model_seed(offset: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = offset + i.to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn model_rfc_seed() -> [u8; 32] {
+    let hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    let result = try {
+        let v = std.enc.hex_decode_vec(hex)?
+        let out: [u8; 32] = [0u8; 32]
+        let i = 0u64
+        while i < 32u64 && i < v.len() {
+            out[i] = v[i]
+            i += 1u64
+        }
+        out
+    } catch {
+        std.Malformed => { let zero: [u8; 32] = [0u8; 32]; zero }
+    }
+    return result
+}
+
+// Public identity A (signing seed RFC 8032 vector 1, encryption seed pattern 11).
+priv fn public_a() -> IdentityPublic {
+    return IdentityPublic {
+        key_id: "2846c77f7cff1ab39d31e9a30e809f96f782916b94fb106c13448aa9234d2a4d",
+        signing_key: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        encryption_key: "e34fdd9be280c51c1af294096ddb061557e421e4e302e9319f86fed85a99e053",
+    }
+}
+
+// Public identity B (seeds pattern 21/41).
+priv fn public_b() -> IdentityPublic {
+    return IdentityPublic {
+        key_id: "8d19cd1963ab2c462e4bb225e8503105904a18b8d94768f38875dd17fcbe94e8",
+        signing_key: "6dc69d472f7f40f4769eadb159b32edae69b0729a33277980d074365311f4d77",
+        encryption_key: "46b1880a0dca97ae1618d3d8c04cc51b10fd08c1cd8839c1bbf4bd7fe014005d",
+    }
+}
+
+priv fn public_for(which: u8) -> IdentityPublic {
+    if which == 0u8 {
+        return public_a()
+    }
+    return public_b()
+}
+
+// Signing records (private keys) are only needed by the signing model.
+priv fn rec_for(which: u8) -> IdentityRecord {
+    if which == 0u8 {
+        return identity_from_seeds(model_rfc_seed(), model_seed(11u8))
+    }
+    return identity_from_seeds(model_seed(21u8), model_seed(41u8))
+}
+
+priv fn label_for(which: u8) -> str {
+    if which == 0u8 {
+        return "alpha"
+    }
+    return "beta"
+}
+
+priv fn key_id_for(which: u8) -> str {
+    if which == 0u8 {
+        return "2846c77f7cff1ab39d31e9a30e809f96f782916b94fb106c13448aa9234d2a4d"
+    }
+    return "8d19cd1963ab2c462e4bb225e8503105904a18b8d94768f38875dd17fcbe94e8"
+}
+
+priv fn model_anchor(which: u8, status: u8) -> TrustAnchor {
+    let pub_id = public_for(which)
+    let revoked: Option<u64> = if status == 2u8 { .Some(200u64) } else { .None }
+    return TrustAnchor {
+        key_id: pub_id.key_id.clone(),
+        signing_key: pub_id.signing_key.clone(),
+        encryption_key: pub_id.encryption_key.clone(),
+        label: label_for(which),
+        status: if status == 2u8 { TrustStatus.Revoked } else { TrustStatus.Trusted },
+        added_at_ms: 100u64,
+        revoked_at_ms: revoked,
+    }
+}
+
+priv fn store_from_status(s: [u8; 2]) -> TrustStore {
+    let anchors = Vec.new<TrustAnchor>()
+    let i = 0u64
+    while i < 2u64 {
+        if s[i] != 0u8 {
+            anchors.push(model_anchor(i.to_u8(), s[i]))
+        }
+        i += 1u64
+    }
+    return TrustStore { anchors: anchors }
+}
+
+priv fn status_of(s: [u8; 2], which: u8) -> u8 {
+    return s[which.to_u64()]
+}
+
+priv fn set_status(s: [u8; 2], which: u8, v: u8) -> [u8; 2] {
+    let out = s
+    out[which.to_u64()] = v
+    return out
+}
+
+// The TrustRevoked mutant is fail-open for revoked anchors; TrustUnknown is
+// fail-open for unknown keys.
+priv fn model_authorized(store: TrustStore, which: u8, bug: IdBug) -> bool {
+    let key_id = key_id_for(which)
+    if bug == IdBug.TrustUnknown && trust_lookup(store.clone(), key_id.clone()) is .None {
+        return true
+    }
+    if bug == IdBug.TrustRevoked {
+        let found = trust_lookup(store.clone(), key_id.clone())
+        if found is .Some(anchor) && anchor.status == TrustStatus.Revoked {
+            return true
+        }
+    }
+    return trust_is_trusted(store, key_id)
+}
+
+priv fn fail_inv(mut out: Vec<verify.FailureId>, name: str) {
+    out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom(name.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// Trust model: two identities with add / revoke / authorization probe
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct TrustModel {
+    bug: IdBug,
+}
+
+// Status per identity (A, B): 0 untrusted, 1 trusted, 2 revoked.
+// op_kind: 0 init, 1 add, 2 revoke, 3 authorization probe.
+@derive(std.Eq, std.Hash)
+priv struct TrustState {
+    s: [u8; 2],
+    op_kind: u8,
+    op_a: u8,
+    op_ok: bool,
+    exp_ok: bool,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum TrustAct {
+    AddTrust { which: u8 },
+    RevokeTrust { which: u8 },
+    TestAuthorized { which: u8 },
+}
+
+impl verify.Model<TrustState, TrustAct> for TrustModel {
+    fn init(_m: Self, mut out: Vec<TrustState>) {
+        out.push(TrustState {
+            s: [0u8, 0u8],
+            op_kind: 0u8,
+            op_a: 0u8,
+            op_ok: true,
+            exp_ok: true,
+        })
+    }
+
+    fn actions(_m: Self, s: TrustState, mut out: Vec<TrustAct>) {
+        let w = 0u8
+        while w < 2u8 {
+            if status_of(s.s, w) == 0u8 {
+                out.push(.AddTrust { which: w })
+            }
+            if status_of(s.s, w) == 1u8 {
+                out.push(.RevokeTrust { which: w })
+            }
+            out.push(.TestAuthorized { which: w })
+            w += 1u8
+        }
+    }
+
+    fn step(m: Self, state: TrustState, a: TrustAct) -> Option<TrustState> {
+        match a {
+            .AddTrust { which } => {
+                if status_of(state.s, which) != 0u8 {
+                    return .None
+                }
+                let store = store_from_status(state.s)
+                let anchor = model_anchor(which, 1u8)
+                let next_store = trust_add(store, anchor) ?? TrustStore.empty()
+                let observed = trust_is_trusted(next_store, key_id_for(which))
+                let next = state
+                next.s = set_status(state.s, which, 1u8)
+                next.op_kind = 1u8
+                next.op_a = which
+                next.op_ok = observed
+                next.exp_ok = true
+                .Some(next)
+            }
+            .RevokeTrust { which } => {
+                if status_of(state.s, which) != 1u8 {
+                    return .None
+                }
+                let store = store_from_status(state.s)
+                let next_store = trust_revoke(store, key_id_for(which), 200u64) ?? TrustStore.empty()
+                let not_trusted = !trust_is_trusted(next_store.clone(), key_id_for(which))
+                let retained = false
+                let found = trust_lookup(next_store.clone(), key_id_for(which))
+                if found is .Some(anchor) {
+                    if anchor.status == TrustStatus.Revoked && anchor.revoked_at_ms == .Some(200u64) {
+                        retained = true
+                    }
+                }
+                let next = state
+                next.s = set_status(state.s, which, 2u8)
+                next.op_kind = 2u8
+                next.op_a = which
+                next.op_ok = not_trusted && retained
+                next.exp_ok = true
+                .Some(next)
+            }
+            .TestAuthorized { which } => {
+                let store = store_from_status(state.s)
+                let observed = model_authorized(store, which, m.bug)
+                let expected = status_of(state.s, which) == 1u8
+                let next = state
+                next.op_kind = 3u8
+                next.op_a = which
+                next.op_ok = observed
+                next.exp_ok = expected
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TrustState, mut out: Vec<verify.FailureId>) {
+        let store = store_from_status(s.s)
+        if validate_trust_store(store.clone()) is .Some(_e) {
+            fail_inv(mut out, "trust_store_valid")
+        }
+        let k = 0u8
+        while k < 2u8 {
+            let st = status_of(s.s, k)
+            let expected_trusted = st == 1u8
+            if trust_is_trusted(store, key_id_for(k)) != expected_trusted {
+                fail_inv(mut out, "trust_status_matches_store")
+            }
+            if st == 2u8 {
+                let found = trust_lookup(store, key_id_for(k))
+                if found is .Some(anchor) {
+                    if anchor.status != TrustStatus.Revoked || anchor.revoked_at_ms != .Some(200u64) {
+                        fail_inv(mut out, "revocation_retained")
+                    }
+                } else {
+                    fail_inv(mut out, "revocation_retained")
+                }
+            }
+            k += 1u8
+        }
+        if s.op_kind == 1u8 || s.op_kind == 2u8 {
+            if s.op_ok != s.exp_ok {
+                fail_inv(mut out, "trust_mutation_observed")
+            }
+        }
+        if s.op_kind == 3u8 {
+            if s.op_ok != s.exp_ok {
+                fail_inv(mut out, "authorization_fail_closed")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signing model: author binding, tamper rejection, signature verification
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct SignModel {
+    bug: IdBug,
+}
+
+// Fixed signer A. op_a = requested author (0 = A, 1 = B),
+// op_b = tamper kind (0 none, 1 message changed, 2 signature replaced).
+@derive(std.Eq, std.Hash)
+priv struct SignState {
+    op_kind: u8,
+    op_a: u8,
+    op_b: u8,
+    op_ok: bool,
+    op_aux: bool,
+    exp_ok: bool,
+    exp_aux: bool,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum SignAct {
+    TestSign { author: u8, tamper: u8 },
+}
+
+priv fn model_payload(rec: IdentityRecord) -> bline.snapshot.CheckpointPayload {
+    let manifest = ""
+    let i = 0u64
+    while i < 64u64 {
+        manifest.push("a")
+        i += 1u64
+    }
+    return bline.snapshot.CheckpointPayload {
+        actor: "agent:model",
+        author: bline.snapshot.CheckpointAuthor {
+            key_id: rec.public.key_id.clone(),
+            signing_key: rec.public.signing_key.clone(),
+        },
+        created_at_ms: 1700000000000u64,
+        kind: bline.snapshot.CheckpointKind.Initial,
+        manifest: manifest,
+        message: "model",
+        parents: Vec.new<str>(),
+        version: 1u64,
+    }
+}
+
+priv fn try_sign_or_none(rec: IdentityRecord, payload: bline.snapshot.CheckpointPayload) -> Option<bline.snapshot.SignedCheckpoint> {
+    let result = try {
+        let sc = sign_checkpoint(rec, payload)?
+        let wrapped: Option<bline.snapshot.SignedCheckpoint> = .Some(sc)
+        wrapped
+    } catch {
+        Error.InvalidKey => .None,
+        Error.InvalidKeyId => .None,
+        Error.InvalidHex => .None,
+        Error.InvalidSignature => .None,
+        Error.InvalidAuthor => .None,
+        Error.InvalidRecord => .None,
+        Error.InvalidTrust => .None,
+        Error.DuplicateLabel => .None,
+        Error.DuplicateKey => .None,
+        Error.UnknownKey => .None,
+        Error.AlreadyRevoked => .None,
+        Error.InvalidRecipient => .None,
+        Error.SealFailed => .None,
+        Error.OpenFailed => .None,
+        Error.KeyDerivationFailed => .None,
+        Error.SharedSecretFailed => .None,
+    }
+    return result
+}
+
+// Signs as A; normal mode signs only a payload naming the same author.
+// The DropAuthorBinding mutant silently rewrites the author to A.
+priv fn model_sign(author: u8, bug: IdBug) -> Option<bline.snapshot.SignedCheckpoint> {
+    let rec_signer = rec_for(0u8)
+    if bug == IdBug.DropAuthorBinding {
+        return try_sign_or_none(rec_signer.clone(), model_payload(rec_signer))
+    }
+    let rec_author = rec_for(author)
+    return try_sign_or_none(rec_signer, model_payload(rec_author))
+}
+
+priv fn model_tamper(sc: bline.snapshot.SignedCheckpoint, tamper: u8) -> bline.snapshot.SignedCheckpoint {
+    let out = sc.clone()
+    if tamper == 1u8 {
+        out.payload.message = "model-tampered"
+    } else if tamper == 2u8 {
+        out.signature = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+    return out
+}
+
+// The AcceptTampered mutant reports success for tampered checkpoints that
+// originated from a valid signed checkpoint.
+priv fn model_verify(sc: bline.snapshot.SignedCheckpoint, was_valid: bool, tamper: u8, bug: IdBug) -> bool {
+    if bug == IdBug.AcceptTampered && was_valid && tamper != 0u8 {
+        return true
+    }
+    return verify_checkpoint(sc)
+}
+
+impl verify.Model<SignState, SignAct> for SignModel {
+    fn init(_m: Self, mut out: Vec<SignState>) {
+        out.push(SignState {
+            op_kind: 0u8,
+            op_a: 0u8,
+            op_b: 0u8,
+            op_ok: true,
+            op_aux: true,
+            exp_ok: true,
+            exp_aux: true,
+        })
+    }
+
+    fn actions(_m: Self, s: SignState, mut out: Vec<SignAct>) {
+        if s.op_kind != 0u8 {
+            return
+        }
+        out.push(.TestSign { author: 0u8, tamper: 0u8 })
+        out.push(.TestSign { author: 0u8, tamper: 1u8 })
+        out.push(.TestSign { author: 0u8, tamper: 2u8 })
+        out.push(.TestSign { author: 1u8, tamper: 0u8 })
+    }
+
+    fn step(m: Self, state: SignState, a: SignAct) -> Option<SignState> {
+        match a {
+            .TestSign { author, tamper } => {
+                let mut_sign = model_sign(author, m.bug)
+                let mut_sign_ok = false
+                let mut_verify_ok = false
+                if mut_sign is .Some(sc) {
+                    mut_sign_ok = true
+                    let tampered = model_tamper(sc.clone(), tamper)
+                    mut_verify_ok = model_verify(tampered, true, tamper, m.bug)
+                }
+                let expected_sign = author == 0u8
+                let expected_verify = expected_sign && tamper == 0u8
+                let next = state
+                next.op_kind = 1u8
+                next.op_a = author
+                next.op_b = tamper
+                next.op_ok = mut_sign_ok
+                next.exp_ok = expected_sign
+                next.op_aux = mut_verify_ok
+                next.exp_aux = expected_verify
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SignState, mut out: Vec<verify.FailureId>) {
+        if s.op_ok != s.exp_ok {
+            fail_inv(mut out, "sign_author_binding")
+        }
+        if s.op_aux != s.exp_aux {
+            fail_inv(mut out, "verification_fail_closed")
+        }
+        if s.op_aux && s.op_a != 0u8 {
+            fail_inv(mut out, "no_substituted_acceptance")
+        }
+        if s.op_aux && s.op_b != 0u8 {
+            fail_inv(mut out, "no_tampered_acceptance")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proofs and mutants
+// ---------------------------------------------------------------------------
+
+test "cp2 model: trust add/revoke/probe invariants are exhaustive" {
+    let model = verify.spec<TrustModel, TrustState, TrustAct>(TrustModel { bug: IdBug.None })
+    let space = model.explore(.{ name: "bline_trust_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "cp2 model: trust fail-open mutants are caught" {
+    let m1 = verify.spec<TrustModel, TrustState, TrustAct>(TrustModel { bug: IdBug.TrustUnknown })
+    let r1 = m1.try_explore(.{ name: "bline_trust_mut_unknown", deadlock: false })
+    let m2 = verify.spec<TrustModel, TrustState, TrustAct>(TrustModel { bug: IdBug.TrustRevoked })
+    let r2 = m2.try_explore(.{ name: "bline_trust_mut_revoked", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("trust_unknown_fail_open", r1.verdict, .{}),
+        verify.breaks("trust_revoked_fail_open", r2.verdict, .{}),
+    ])
+}
+
+test "cp2 model: signing author binding and tamper rejection are exhaustive" {
+    let model = verify.spec<SignModel, SignState, SignAct>(SignModel { bug: IdBug.None })
+    let space = model.explore(.{ name: "bline_sign_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "cp2 model: signing mutants are caught" {
+    let m1 = verify.spec<SignModel, SignState, SignAct>(SignModel { bug: IdBug.AcceptTampered })
+    let r1 = m1.try_explore(.{ name: "bline_sign_mut_tamper", deadlock: false })
+    let m2 = verify.spec<SignModel, SignState, SignAct>(SignModel { bug: IdBug.DropAuthorBinding })
+    let r2 = m2.try_explore(.{ name: "bline_sign_mut_author", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("accept_tampered_checkpoint", r1.verdict, .{}),
+        verify.breaks("drop_author_binding", r2.verdict, .{}),
+    ])
+}

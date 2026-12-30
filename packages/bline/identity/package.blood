@@ -3,6 +3,9 @@ Package {
     name: "bline.identity"
     version: "0.1.0"
     caps: []
+    deps: [
+        Dep { name: "bline.snapshot", caps: [] }
+    ]
     test_deps: [Dep { name: "verify", source: .Blood }]
     test_caps: [.Random, .Scheduler]
 }

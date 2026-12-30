@@ -1,0 +1,756 @@
+namespace bline.snapshot;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn h64(ch: str) -> str {
+    let out = ""
+    while out.len() < 64u64 {
+        out.push(ch)
+    }
+    return out
+}
+
+priv fn h128(ch: str) -> str {
+    let out = ""
+    while out.len() < 128u64 {
+        out.push(ch)
+    }
+    return out
+}
+
+priv fn e(path: str, blob: str, size: u64, executable: bool) -> ManifestEntry {
+    return ManifestEntry { path: path.clone(), blob: blob.clone(), size: size, executable: executable }
+}
+
+priv fn m1() -> Manifest {
+    return make_manifest([e("a.txt", blob_id("alpha"), 5u64, false)])
+}
+
+priv fn m2() -> Manifest {
+    return make_manifest([
+        e("a.txt", blob_id("alpha"), 5u64, false),
+        e("dir/b.txt", blob_id("beta"), 4u64, true),
+    ])
+}
+
+priv fn m3() -> Manifest {
+    return make_manifest([
+        e("a.txt", blob_id("alpha2"), 6u64, false),
+        e("c.txt", blob_id("gamma"), 5u64, false),
+    ])
+}
+
+priv fn seed_bytes(hex: str) -> [u8; 32] fails { Error } {
+    let decoded = hex_decode(hex)
+    let .Some(bytes) = decoded else { fail Error.InvalidAuthor }
+    if bytes.len() != 32u64 {
+        fail Error.InvalidAuthor
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    return out
+}
+
+priv fn author_a() -> CheckpointAuthor fails { Error } {
+    let seed = seed_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let pk = std.crypto.ed25519_public(seed)
+    let sk_hex = hex_encode(pk)
+    let kid = signing_key_id(sk_hex)
+    let .Some(id) = kid else { fail Error.InvalidAuthor }
+    return CheckpointAuthor { key_id: id, signing_key: sk_hex }
+}
+
+priv fn payload(actor: str, message: str, kind: CheckpointKind, parents: Vec<str>) -> CheckpointPayload fails { Error } {
+    return CheckpointPayload {
+        actor: actor.clone(),
+        author: author_a()?,
+        created_at_ms: 1790000000000u64,
+        kind: kind,
+        manifest: manifest_id(m2())?,
+        message: message.clone(),
+        parents: parents.clone(),
+        version: 1u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hex, paths, globs, ignore
+// ---------------------------------------------------------------------------
+
+test "cp2 hex and blob ids match BLAKE3 vectors" {
+    assert blob_id("") == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert blob_id("abc") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert hex_encode([0u8, 15u8, 16u8, 255u8]) == "000f10ff"
+    let .Some(decoded) = hex_decode("000f10ff") else { fail Error.InvalidFormat }
+    assert decoded.len() == 4u64 && decoded[3u64] == 255u8
+    assert hex_decode("00FF") is .None
+    assert hex_decode("abc") is .None
+    assert is_lower_hex("0123456789abcdef", 16u64)
+    assert !is_lower_hex("0123456789ABCDEF", 16u64)
+    assert !is_lower_hex("0123", 5u64)
+}
+
+test "cp2 paths reject traversal, reserved components, and non-portable bytes" {
+    assert is_safe_path("README.md")
+    assert is_safe_path("src/main.blood")
+    assert is_safe_path(".env.example")
+    assert check_path("") == .Some(PathError.Empty)
+    assert check_path("/etc/passwd") == .Some(PathError.Absolute)
+    assert check_path("C:/work/file") == .Some(PathError.Drive)
+    assert check_path("a/../b") == .Some(PathError.BadSegment)
+    assert check_path("a/./b") == .Some(PathError.BadSegment)
+    assert check_path("a//b") == .Some(PathError.BadSegment)
+    assert check_path("a/") == .Some(PathError.BadSegment)
+    assert check_path("a\\b") == .Some(PathError.BadByte)
+    assert check_path("a\u{0}b") == .Some(PathError.BadByte)
+    let long = ""
+    while long.len() <= MAX_PATH_BYTES {
+        long.push("a")
+    }
+    assert check_path(long) == .Some(PathError.TooLong)
+    assert check_path(".bline/vault.json") == .Some(PathError.Reserved)
+    assert check_path("dir/.git/HEAD") == .Some(PathError.Reserved)
+    assert check_path("dir/.GIT/hooks") == .Some(PathError.Reserved)
+    assert check_path("x/.Bline/y") == .Some(PathError.Reserved)
+    assert is_hard_excluded("a/.git/config")
+    assert is_hard_excluded("a/.bline/objects/aa/bb")
+    assert is_hard_excluded("a/.Git/config")
+    assert !is_hard_excluded("a/git/config")
+    assert !is_hard_excluded("a/.gitignore")
+}
+
+test "cp2 glob matcher handles star, question, double star, and slash boundaries" {
+    assert glob_match("*.rs", "main.rs")
+    assert !glob_match("*.rs", "src/main.rs")
+    assert glob_match("src/*.rs", "src/main.rs")
+    assert !glob_match("src/*.rs", "src/x/main.rs")
+    assert glob_match("src/**/*.rs", "src/main.rs")
+    assert glob_match("src/**/*.rs", "src/x/y/main.rs")
+    assert glob_match("**/target", "target")
+    assert glob_match("**/target", "a/target")
+    assert glob_match("**/target", "a/b/target")
+    assert glob_match("a/**/b", "a/b")
+    assert glob_match("a/**/b", "a/x/y/b")
+    assert glob_match("file?.txt", "file1.txt")
+    assert !glob_match("file?.txt", "file10.txt")
+    assert !glob_match("file?.txt", "file/.txt")
+    assert glob_match("docs/**", "docs/a.md")
+    assert parse_ignore_rule("", "") is .None
+    assert parse_ignore_rule("", "# comment") is .None
+    assert parse_ignore_rule("", "!") is .None
+    assert parse_ignore_rule("", "/") is .None
+    assert parse_ignore_rule("../bad", "*.log") is .None
+}
+
+test "cp2 ignore matcher applies hard excludes, config globs, and gitignore negation" {
+    let matcher = IgnoreMatcher.new(["node_modules", "*.tmp"])
+    let with_rules = matcher
+        .add_gitignore("", "*.log\n!important.log\nbuild/\n/secret.txt\ndocs/**/*.md")
+    assert with_rules.is_ignored(".bline/vault.json", false)
+    assert with_rules.is_ignored(".git/config", false)
+    assert with_rules.is_ignored("x/.git/HEAD", false)
+    assert with_rules.is_ignored("node_modules/pkg/index.js", false)
+    assert with_rules.is_ignored("src/a.tmp", false)
+    assert with_rules.is_ignored("src/a.log", false)
+    assert !with_rules.is_ignored("important.log", false)
+    assert !with_rules.is_ignored("src/important.log", false)
+    assert with_rules.is_ignored("src/other.log", false)
+    assert with_rules.is_ignored("build/out.bin", false)
+    assert with_rules.is_ignored("src/build/out.bin", false)
+    assert with_rules.is_ignored("secret.txt", false)
+    assert !with_rules.is_ignored("src/secret.txt", false)
+    assert with_rules.is_ignored("docs/a.md", false)
+    assert with_rules.is_ignored("docs/x/y/a.md", false)
+    assert !with_rules.is_ignored("docs/a.txt", false)
+    assert !with_rules.is_ignored("src/keep.txt", false)
+}
+
+test "cp2 nested gitignore rules are scoped and negations re-include" {
+    let root_only = IgnoreMatcher.new([])
+        .add_gitignore("", "*.log\n")
+    let nested = root_only.add_gitignore("sub", "!keep.log\nlocal.txt\n")
+    assert nested.is_ignored("other/keep.log", false)
+    assert !nested.is_ignored("sub/keep.log", false)
+    assert nested.is_ignored("sub/other.log", false)
+    assert nested.is_ignored("sub/local.txt", false)
+    assert nested.is_ignored("sub/deep/local.txt", false)
+    assert !nested.is_ignored("other/local.txt", false)
+    assert !nested.is_ignored("sub/keep.txt", false)
+}
+
+// ---------------------------------------------------------------------------
+// Manifests and diffs
+// ---------------------------------------------------------------------------
+
+test "cp2 manifests canonicalize, validate, and reject non-canonical JSON" {
+    let a = e("b.txt", blob_id("b"), 1u64, true)
+    let b = e("a.txt", blob_id("a"), 1u64, false)
+    let manifest = make_manifest([a.clone(), b.clone()])
+    assert manifest.entries[0u64].path == "a.txt"
+    assert manifest.entries[1u64].path == "b.txt"
+    assert validate_manifest(manifest.clone()) is .None
+    let encoded = encode_manifest(manifest.clone())?
+    assert encoded.starts_with("{\"entries\":[")
+    assert encoded.ends_with("],\"version\":1}")
+    assert encoded.contains("\"blob\":\"")
+    assert encoded.contains("\"executable\":false")
+    assert !encoded.contains(" ")
+    let decoded = decode_manifest(encoded.clone())?
+    assert decoded == manifest
+    let id = manifest_id(manifest.clone())?
+    assert is_lower_hex(id, 64u64)
+    assert id == blob_id(encoded.clone())
+    assert manifest_id(decoded.clone())? == id
+
+    let bad_json = try {
+        let _m = decode_manifest("{not json")?
+        false
+    } catch {
+        Error.InvalidFormat => true,
+        Error.UnsupportedVersion => false,
+        Error.InvalidPath => false,
+        Error.ReservedPath => false,
+        Error.DuplicatePath => false,
+        Error.UnsortedEntries => false,
+        Error.InvalidEntry => false,
+        Error.InvalidManifestId => false,
+        Error.InvalidSignatureField => false,
+        Error.InvalidCheckpoint => false,
+        Error.InvalidParents => false,
+        Error.InvalidActor => false,
+        Error.InvalidAuthor => false,
+        Error.InvalidKind => false,
+        Error.MessageTooLong => false,
+        Error.DagDuplicateId => false,
+        Error.DagMissingParent => false,
+        Error.DagCycle => false,
+    }
+    assert bad_json
+
+    let unsorted = Manifest { version: 1u64, entries: [a.clone(), b.clone()] }
+    assert validate_manifest(unsorted) == .Some(Error.UnsortedEntries)
+    let dup = Manifest { version: 1u64, entries: [a.clone(), a.clone()] }
+    assert validate_manifest(dup) == .Some(Error.DuplicatePath)
+    let bad_path = Manifest { version: 1u64, entries: [e("../x", blob_id("x"), 1u64, false)] }
+    assert validate_manifest(bad_path) == .Some(Error.InvalidPath)
+    let reserved = Manifest { version: 1u64, entries: [e(".git/config", blob_id("x"), 1u64, false)] }
+    assert validate_manifest(reserved) == .Some(Error.ReservedPath)
+    let bad_blob = Manifest { version: 1u64, entries: [e("a.txt", "XYZ", 1u64, false)] }
+    assert validate_manifest(bad_blob) == .Some(Error.InvalidEntry)
+    let bad_version = Manifest { version: 2u64, entries: [] }
+    assert validate_manifest(bad_version) == .Some(Error.UnsupportedVersion)
+
+    // Pretty-printed / non-canonical JSON must be rejected.
+    let pretty = encoded.replace(",\"", ",\n\"")
+    let rejected = try {
+        let _m = decode_manifest(pretty)?
+        false
+    } catch {
+        Error.InvalidFormat => true,
+        Error.UnsupportedVersion => false,
+        Error.InvalidPath => false,
+        Error.ReservedPath => false,
+        Error.DuplicatePath => false,
+        Error.UnsortedEntries => false,
+        Error.InvalidEntry => false,
+        Error.InvalidManifestId => false,
+        Error.InvalidSignatureField => false,
+        Error.InvalidCheckpoint => false,
+        Error.InvalidParents => false,
+        Error.InvalidActor => false,
+        Error.InvalidAuthor => false,
+        Error.InvalidKind => false,
+        Error.MessageTooLong => false,
+        Error.DagDuplicateId => false,
+        Error.DagMissingParent => false,
+        Error.DagCycle => false,
+    }
+    assert rejected
+}
+
+test "cp2 checkpoint ids and signing bytes use separate domains over canonical payload" {
+    let p = payload("agent:test", "manual checkpoint", CheckpointKind.Manual, [h64("a")])?
+    assert validate_checkpoint_payload(p.clone()) is .None
+    let canonical = encode_checkpoint_payload(p.clone())?
+    assert canonical.starts_with("{\"actor\":\"agent:test\",\"author\":{")
+    assert canonical.ends_with("}")
+    let decoded = decode_checkpoint_payload(canonical.clone())?
+    assert decoded == p
+    let id = checkpoint_id(p.clone())?
+    let canonical_bytes: [u8] = canonical
+    let id_buf = std.bytes.of_str(CHECKPOINT_DOMAIN_ID)
+    id_buf.push(0u8)
+    let i = 0u64
+    while i < canonical_bytes.len() {
+        id_buf.push(canonical_bytes[i])
+        i += 1u64
+    }
+    assert id == hex_encode(std.hash.blake3(id_buf))
+    assert id != blob_id(canonical.clone())
+    let sig_bytes = checkpoint_signing_bytes(p.clone())?
+    let canonical_bytes2: [u8] = canonical
+    let expected_sig_len = CHECKPOINT_DOMAIN_SIG.len() + 1u64 + canonical_bytes2.len()
+    assert sig_bytes.len() == expected_sig_len
+    assert sig_bytes[0u64] == 98u8 // 'b' of bline.checkpoint.sig.v1
+    let prefix = ""
+    let j = 0u64
+    while j < CHECKPOINT_DOMAIN_SIG.len() {
+        prefix.push_scalar(sig_bytes[j].to_u32())
+        j += 1u64
+    }
+    assert prefix == CHECKPOINT_DOMAIN_SIG
+    assert sig_bytes[CHECKPOINT_DOMAIN_SIG.len()] == 0u8
+    let c1 = canonical.clone()
+    let c2 = canonical.replace("manual checkpoint", "manual checkpoint 2")
+    let p2 = decode_checkpoint_payload(c2.clone())?
+    assert checkpoint_signing_bytes(p2)? != sig_bytes
+    assert checkpoint_id(p2)? != id
+    assert canonical == c1
+}
+
+test "cp2 checkpoint payload validation rejects malformed and unsigned shapes" {
+    let parent = h64("a")
+    let valid = payload("agent:test", "ok", CheckpointKind.Manual, [parent.clone()])?
+    let mut_version = valid.clone()
+    mut_version.version = 2u64
+    assert validate_checkpoint_payload(mut_version) == .Some(Error.UnsupportedVersion)
+    let mut_manifest = valid.clone()
+    mut_manifest.manifest = "abc"
+    assert validate_checkpoint_payload(mut_manifest) == .Some(Error.InvalidManifestId)
+    let mut_author = valid.clone()
+    mut_author.author.key_id = h64("0")
+    assert validate_checkpoint_payload(mut_author) == .Some(Error.InvalidAuthor)
+    let mut_author_hex = valid.clone()
+    mut_author_hex.author.signing_key = "ZZ"
+    assert validate_checkpoint_payload(mut_author_hex) == .Some(Error.InvalidAuthor)
+    let mut_actor = valid.clone()
+    mut_actor.actor = ""
+    assert validate_checkpoint_payload(mut_actor) == .Some(Error.InvalidActor)
+    let too_long_actor = ""
+    while too_long_actor.len() <= MAX_ACTOR_BYTES {
+        too_long_actor.push("a")
+    }
+    let mut_actor2 = valid.clone()
+    mut_actor2.actor = too_long_actor
+    assert validate_checkpoint_payload(mut_actor2) == .Some(Error.InvalidActor)
+    let mut_message = valid.clone()
+    mut_message.message = "x\u{0}y"
+    assert validate_checkpoint_payload(mut_message) == .Some(Error.InvalidCheckpoint)
+    let long_msg = ""
+    while long_msg.len() <= MAX_MESSAGE_BYTES {
+        long_msg.push("m")
+    }
+    let mut_msg2 = valid.clone()
+    mut_msg2.message = long_msg
+    assert validate_checkpoint_payload(mut_msg2) == .Some(Error.MessageTooLong)
+    let mut_parent_hex = valid.clone()
+    mut_parent_hex.parents = ["short"]
+    assert validate_checkpoint_payload(mut_parent_hex) == .Some(Error.InvalidParents)
+    let mut_parents_zero = valid.clone()
+    mut_parents_zero.parents = Vec.new<str>()
+    assert validate_checkpoint_payload(mut_parents_zero) == .Some(Error.InvalidParents)
+    let mut_parents_two = valid.clone()
+    mut_parents_two.parents = [h64("a"), h64("b")]
+    assert validate_checkpoint_payload(mut_parents_two) == .Some(Error.InvalidParents)
+    let mut_parents_dup = valid.clone()
+    mut_parents_dup.parents = [h64("a"), h64("a")]
+    assert validate_checkpoint_payload(mut_parents_dup) == .Some(Error.InvalidParents)
+
+    let initial_bad = payload("agent:test", "init", CheckpointKind.Initial, [parent.clone()])?
+    assert validate_checkpoint_payload(initial_bad) == .Some(Error.InvalidParents)
+    let initial_bad2 = payload("agent:test", "init", CheckpointKind.Initial, [parent])?
+    assert validate_checkpoint_payload(initial_bad2) == .Some(Error.InvalidParents)
+    let initial = payload("agent:test", "init", CheckpointKind.Initial, Vec.new<str>())?
+    assert validate_checkpoint_payload(initial) is .None
+    let merge_bad = payload("agent:test", "merge", CheckpointKind.Merge, [h64("a")])?
+    assert validate_checkpoint_payload(merge_bad) == .Some(Error.InvalidParents)
+    let merge_ok = payload("agent:test", "merge", CheckpointKind.Merge, [h64("a"), h64("b")])?
+    assert validate_checkpoint_payload(merge_ok) is .None
+}
+
+test "cp2 signed checkpoint envelope requires a lowercase 128-char signature" {
+    let p = payload("agent:test", "manual", CheckpointKind.Manual, [h64("a")])?
+    let sig = h128("0")
+    let sc = SignedCheckpoint { payload: p.clone(), signature: sig.clone() }
+    let wire = encode_signed_checkpoint(sc.clone())?
+    assert wire.starts_with("{\"payload\":{")
+    assert wire.ends_with("}")
+    let decoded = decode_signed_checkpoint(wire.clone())?
+    assert decoded == sc
+    let bad_sig = SignedCheckpoint { payload: p.clone(), signature: "nothex" }
+    let rejected = try {
+        let _w = encode_signed_checkpoint(bad_sig)?
+        false
+    } catch {
+        Error.InvalidSignatureField => true,
+        Error.InvalidFormat => false,
+        Error.UnsupportedVersion => false,
+        Error.InvalidPath => false,
+        Error.ReservedPath => false,
+        Error.DuplicatePath => false,
+        Error.UnsortedEntries => false,
+        Error.InvalidEntry => false,
+        Error.InvalidManifestId => false,
+        Error.InvalidCheckpoint => false,
+        Error.InvalidParents => false,
+        Error.InvalidActor => false,
+        Error.InvalidAuthor => false,
+        Error.InvalidKind => false,
+        Error.MessageTooLong => false,
+        Error.DagDuplicateId => false,
+        Error.DagMissingParent => false,
+        Error.DagCycle => false,
+    }
+    assert rejected
+    let uppercase = SignedCheckpoint { payload: p, signature: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    let rejected2 = try {
+        let _w = encode_signed_checkpoint(uppercase)?
+        false
+    } catch {
+        Error.InvalidSignatureField => true,
+        Error.InvalidFormat => false,
+        Error.UnsupportedVersion => false,
+        Error.InvalidPath => false,
+        Error.ReservedPath => false,
+        Error.DuplicatePath => false,
+        Error.UnsortedEntries => false,
+        Error.InvalidEntry => false,
+        Error.InvalidManifestId => false,
+        Error.InvalidCheckpoint => false,
+        Error.InvalidParents => false,
+        Error.InvalidActor => false,
+        Error.InvalidAuthor => false,
+        Error.InvalidKind => false,
+        Error.MessageTooLong => false,
+        Error.DagDuplicateId => false,
+        Error.DagMissingParent => false,
+        Error.DagCycle => false,
+    }
+    assert rejected2
+}
+
+// ---------------------------------------------------------------------------
+// Diffs and algebra
+// ---------------------------------------------------------------------------
+
+test "cp2 diff_manifests reports added, modified, deleted, unchanged and applies cleanly" {
+    let from = m2()
+    let to = m3()
+    let plan = diff_manifests(from.clone(), to.clone())
+    assert plan.added.len() == 1u64 && plan.added[0u64].path == "c.txt"
+    assert plan.deleted.len() == 1u64 && plan.deleted[0u64].path == "dir/b.txt"
+    assert plan.modified.len() == 1u64 && plan.modified[0u64].path == "a.txt"
+    assert plan.unchanged == 0u64
+    let applied = apply_diff(from.clone(), plan)
+    assert applied == to
+    let empty = diff_manifests(from.clone(), from.clone())
+    assert empty.added.len() == 0u64 && empty.modified.len() == 0u64 && empty.deleted.len() == 0u64
+    assert empty.unchanged == from.entries.len()
+    let same = apply_diff(from.clone(), empty)
+    assert same == from
+    let to_empty_plan = diff_manifests(m2(), Manifest.empty())
+    assert to_empty_plan.deleted.len() == 2u64 && to_empty_plan.added.len() == 0u64
+    assert apply_diff(m2(), to_empty_plan) == Manifest.empty()
+}
+
+test "cp2 property: diff/apply algebra holds for generated manifests" {
+    verify.property(seed: 0x52d1ffu64, trials: 200u64) { mut t =>
+        let paths = ["a.txt", "b.txt", "c.txt", "dir/d.txt"]
+        let from_entries = Vec.new<ManifestEntry>()
+        let to_entries = Vec.new<ManifestEntry>()
+        let i = 0u64
+        while i < 4u64 {
+            let p: str = paths[i]
+            if t.bool() {
+                let use_b = t.bool()
+                let blob = if use_b { blob_id("second-blob-content") } else { blob_id("first-blob") }
+                let size = if use_b { 19u64 } else { 10u64 }
+                let ex = t.bool()
+                from_entries.push(e(p, blob, size, ex))
+            }
+            if t.bool() {
+                let use_b = t.bool()
+                let blob = if use_b { blob_id("second-blob-content") } else { blob_id("first-blob") }
+                let size = if use_b { 19u64 } else { 10u64 }
+                let ex = t.bool()
+                to_entries.push(e(p, blob, size, ex))
+            }
+            i += 1u64
+        }
+        let from = make_manifest(from_entries.clone())
+        let to = make_manifest(to_entries.clone())
+        let plan = diff_manifests(from.clone(), to.clone())
+        let applied = apply_diff(from.clone(), plan.clone())
+        assert applied == to
+        let back = diff_manifests(to.clone(), from.clone())
+        assert back.unchanged == plan.unchanged
+        assert back.added.len() == plan.deleted.len()
+        assert back.deleted.len() == plan.added.len()
+        assert back.modified.len() == plan.modified.len()
+        let union_paths = Vec.new<str>()
+        for x in from.entries {
+            if !union_paths.contains(x.path.clone()) {
+                union_paths.push(x.path.clone())
+            }
+        }
+        for x in to.entries {
+            if !union_paths.contains(x.path.clone()) {
+                union_paths.push(x.path.clone())
+            }
+        }
+        let accounted = plan.added.len() + plan.modified.len() + plan.deleted.len() + plan.unchanged
+        assert accounted == union_paths.len()
+        assert union_paths.len() >= to.entries.len()
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DAG validation, ancestry, LCA
+// ---------------------------------------------------------------------------
+
+test "cp2 DAG validation, ancestors, first-parent line, and LCA" {
+    let a = h64("a")
+    let b = h64("b")
+    let c = h64("c")
+    let d = h64("d")
+    let e_ = h64("e")
+    let f = h64("f")
+    let x = h64("1")
+    let y = h64("2")
+    let nodes = Vec.new<CheckpointRef>()
+    nodes.push(CheckpointRef { id: a.clone(), parents: Vec.new<str>() })
+    nodes.push(CheckpointRef { id: b.clone(), parents: [a.clone()] })
+    nodes.push(CheckpointRef { id: c.clone(), parents: [b.clone()] })
+    nodes.push(CheckpointRef { id: d.clone(), parents: [a.clone()] })
+    nodes.push(CheckpointRef { id: e_.clone(), parents: [c.clone(), d.clone()] })
+    nodes.push(CheckpointRef { id: f.clone(), parents: [e_.clone()] })
+    assert validate_dag(nodes.clone()) is .None
+    let dup = Vec.new<CheckpointRef>()
+    dup.push(nodes[0u64].clone())
+    dup.push(CheckpointRef { id: a.clone(), parents: Vec.new<str>() })
+    assert validate_dag(dup.clone()) == .Some(Error.DagDuplicateId)
+    let missing = Vec.new<CheckpointRef>()
+    missing.push(CheckpointRef { id: b.clone(), parents: [a.clone()] })
+    assert validate_dag(missing.clone()) == .Some(Error.DagMissingParent)
+    let cycle = Vec.new<CheckpointRef>()
+    cycle.push(CheckpointRef { id: a.clone(), parents: [b.clone()] })
+    cycle.push(CheckpointRef { id: b.clone(), parents: [a.clone()] })
+    assert validate_dag(cycle.clone()) == .Some(Error.DagCycle)
+    let self_cycle = Vec.new<CheckpointRef>()
+    self_cycle.push(CheckpointRef { id: a.clone(), parents: [a.clone()] })
+    assert validate_dag(self_cycle.clone()) == .Some(Error.DagCycle)
+
+    let anc = dag_ancestors(nodes.clone(), e_.clone())
+    if anc is .Some(list) {
+        assert list.len() == 5u64
+        assert list.contains(a.clone()) && list.contains(b.clone()) && list.contains(c.clone())
+        assert list.contains(d.clone()) && list.contains(e_.clone())
+        assert !list.contains(f.clone())
+    }
+    assert dag_is_ancestor(nodes.clone(), a.clone(), f.clone())
+    assert dag_is_ancestor(nodes.clone(), f.clone(), f.clone())
+    assert !dag_is_ancestor(nodes.clone(), f.clone(), a.clone())
+    assert !dag_is_ancestor(nodes.clone(), x.clone(), a.clone())
+    let line = dag_first_parent_line(nodes.clone(), f.clone())
+    if line is .Some(expected) {
+        assert expected.len() == 5u64
+        assert expected[0u64] == f && expected[1u64] == e_ && expected[2u64] == c
+        assert expected[3u64] == b && expected[4u64] == a
+    }
+    let lca1 = dag_lowest_common_ancestors(nodes.clone(), c.clone(), d.clone())
+    if lca1 is .Some(one1) {
+        assert one1.len() == 1u64 && one1[0u64] == a
+    } else {
+        assert false
+    }
+    let lca2 = dag_lowest_common_ancestors(nodes.clone(), f.clone(), b.clone())
+    if lca2 is .Some(one2) {
+        assert one2.len() == 1u64 && one2[0u64] == b
+    } else {
+        assert false
+    }
+    let lca3 = dag_lowest_common_ancestors(nodes.clone(), a.clone(), a.clone())
+    if lca3 is .Some(one3) {
+        assert one3.len() == 1u64 && one3[0u64] == a
+    } else {
+        assert false
+    }
+
+    // Criss-cross merges have two maximal common ancestors.
+    let criss = Vec.new<CheckpointRef>()
+    criss.push(CheckpointRef { id: a.clone(), parents: Vec.new<str>() })
+    criss.push(CheckpointRef { id: x.clone(), parents: [a.clone()] })
+    criss.push(CheckpointRef { id: y.clone(), parents: [a.clone()] })
+    criss.push(CheckpointRef { id: h64("3"), parents: [x.clone(), y.clone()] })
+    criss.push(CheckpointRef { id: h64("4"), parents: [x.clone(), y.clone()] })
+    assert validate_dag(criss.clone()) is .None
+    let lca4 = dag_lowest_common_ancestors(criss, h64("3"), h64("4"))
+    if lca4 is .Some(two) {
+        assert two.len() == 2u64
+        assert two.contains(x.clone()) && two.contains(y.clone())
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Merge classification
+// ---------------------------------------------------------------------------
+
+priv fn expect_op(plan: MergePlan, path: str, action: MergeAction, conflict: Option<MergeConflict>) {
+    let i = 0u64
+    let found = false
+    while i < plan.ops.len() {
+        if plan.ops[i].path == path {
+            found = true
+            assert plan.ops[i].action == action
+            assert plan.ops[i].conflict == conflict
+        }
+        i += 1u64
+    }
+    assert found
+}
+
+test "cp2 merge classification covers clean and conflict cases" {
+    let k = blob_id("base")
+    let o = blob_id("ours")
+    let t = blob_id("theirs")
+    let ex = blob_id("exec-content")
+    let base = make_manifest([
+        e("both-del.txt", k.clone(), 1u64, false),
+        e("both-mod.txt", k.clone(), 1u64, false),
+        e("both-same.txt", k.clone(), 1u64, false),
+        e("clean.txt", k.clone(), 1u64, false),
+        e("exec-conflict.txt", k.clone(), 1u64, false),
+        e("mod-del-ours.txt", k.clone(), 1u64, false),
+        e("mod-del-theirs.txt", k.clone(), 1u64, false),
+        e("ours-change.txt", k.clone(), 1u64, false),
+        e("ours-del.txt", k.clone(), 1u64, false),
+        e("theirs-change.txt", k.clone(), 1u64, false),
+        e("theirs-del.txt", k.clone(), 1u64, false),
+    ])
+    let ours = make_manifest([
+        e("both-added.txt", o.clone(), 1u64, false),
+        e("both-mod.txt", o.clone(), 1u64, false),
+        e("both-same.txt", o.clone(), 1u64, false),
+        e("clean.txt", k.clone(), 1u64, false),
+        e("exec-conflict.txt", ex.clone(), 1u64, true),
+        e("mod-del-ours.txt", o.clone(), 1u64, false),
+        e("ours-change.txt", o.clone(), 1u64, false),
+        e("ours-del.txt", k.clone(), 1u64, false),
+        e("theirs-change.txt", k.clone(), 1u64, false),
+        e("theirs-del.txt", k.clone(), 1u64, false),
+    ])
+    let theirs = make_manifest([
+        e("both-added.txt", t.clone(), 1u64, false),
+        e("both-mod.txt", t.clone(), 1u64, false),
+        e("both-same.txt", o.clone(), 1u64, false),
+        e("clean.txt", k.clone(), 1u64, false),
+        e("exec-conflict.txt", ex.clone(), 1u64, false),
+        e("mod-del-theirs.txt", t.clone(), 1u64, false),
+        e("ours-change.txt", k.clone(), 1u64, false),
+        e("theirs-change.txt", t.clone(), 1u64, false),
+    ])
+    let plan = plan_merge(base.clone(), ours.clone(), theirs.clone())
+    assert plan.ops.len() == 12u64
+    expect_op(plan.clone(), "clean.txt", MergeAction.Ours, .None)
+    expect_op(plan.clone(), "ours-change.txt", MergeAction.Ours, .None)
+    expect_op(plan.clone(), "theirs-change.txt", MergeAction.Theirs, .None)
+    expect_op(plan.clone(), "both-same.txt", MergeAction.Ours, .None)
+    expect_op(plan.clone(), "both-del.txt", MergeAction.None, .None)
+    expect_op(plan.clone(), "ours-del.txt", MergeAction.Delete, .None)
+    expect_op(plan.clone(), "theirs-del.txt", MergeAction.Delete, .None)
+    expect_op(plan.clone(), "mod-del-ours.txt", MergeAction.Conflict, .Some(MergeConflict.ModifyDeleteTheirsDeleted))
+    expect_op(plan.clone(), "mod-del-theirs.txt", MergeAction.Conflict, .Some(MergeConflict.ModifyDeleteOursDeleted))
+    expect_op(plan.clone(), "both-mod.txt", MergeAction.Conflict, .Some(MergeConflict.BothModified))
+    expect_op(plan.clone(), "both-added.txt", MergeAction.Conflict, .Some(MergeConflict.BothAdded))
+    expect_op(plan.clone(), "exec-conflict.txt", MergeAction.Conflict, .Some(MergeConflict.Executable))
+    assert materialize_clean_merge(ours.clone(), theirs.clone(), plan) is .None
+
+    // Clean non-overlapping merge materializes the expected combined manifest.
+    let clean_base = make_manifest([
+        e("a.txt", k.clone(), 1u64, false),
+        e("b.txt", k.clone(), 1u64, false),
+        e("c.txt", k.clone(), 1u64, false),
+    ])
+    let clean_ours = make_manifest([
+        e("a.txt", o.clone(), 1u64, false),
+        e("b.txt", k.clone(), 1u64, false),
+        e("c.txt", k.clone(), 1u64, false),
+        e("ours-new.txt", o.clone(), 1u64, true),
+    ])
+    let clean_theirs = make_manifest([
+        e("a.txt", k.clone(), 1u64, false),
+        e("b.txt", t.clone(), 1u64, false),
+        e("new.txt", t.clone(), 1u64, false),
+    ])
+    let clean_plan = plan_merge(clean_base, clean_ours.clone(), clean_theirs.clone())
+    let merged = materialize_clean_merge(clean_ours, clean_theirs, clean_plan)
+    if merged is .Some(final_manifest) {
+        let expected = make_manifest([
+            e("a.txt", o.clone(), 1u64, false),
+            e("b.txt", t.clone(), 1u64, false),
+            e("new.txt", t.clone(), 1u64, false),
+            e("ours-new.txt", o.clone(), 1u64, true),
+        ])
+        assert final_manifest == expected
+    }
+}
+
+test "cp2 property: merging against an unchanged side reproduces the changed side" {
+    verify.property(seed: 0xbeef01u64, trials: 120u64) { mut t =>
+        let paths = ["a.txt", "b.txt", "c.txt"]
+        let base_entries = Vec.new<ManifestEntry>()
+        let ours_entries = Vec.new<ManifestEntry>()
+        let theirs_entries = Vec.new<ManifestEntry>()
+        let i = 0u64
+        while i < 3u64 {
+            let p: str = paths[i]
+            if t.bool() {
+                let ex = t.bool()
+                base_entries.push(e(p, blob_id("base-v"), 10u64, ex))
+            }
+            if t.bool() {
+                let ex = t.bool()
+                ours_entries.push(e(p, blob_id("ours-v"), 11u64, ex))
+            }
+            if t.bool() {
+                let ex = t.bool()
+                theirs_entries.push(e(p, blob_id("theirs-v"), 12u64, ex))
+            }
+            i += 1u64
+        }
+        let base = make_manifest(base_entries)
+        let ours = make_manifest(ours_entries)
+        let theirs = make_manifest(theirs_entries)
+        let plan_o = plan_merge(base.clone(), ours.clone(), base.clone())
+        let merged_o = materialize_clean_merge(ours.clone(), base.clone(), plan_o)
+        if merged_o is .Some(mo) {
+            assert mo == ours
+        } else {
+            assert false
+        }
+        let plan_t = plan_merge(base.clone(), base.clone(), theirs.clone())
+        let merged_t = materialize_clean_merge(base.clone(), theirs.clone(), plan_t)
+        if merged_t is .Some(mt) {
+            assert mt == theirs
+        } else {
+            assert false
+        }
+        let same_plan = plan_merge(base.clone(), ours.clone(), ours.clone())
+        let same = materialize_clean_merge(ours.clone(), ours.clone(), same_plan)
+        if same is .Some(ms) {
+            assert ms == ours
+        } else {
+            assert false
+        }
+        true
+    }
+}

@@ -1,6 +1,1411 @@
-namespace bline.snapshot
+namespace bline.snapshot;
 
-/// CP0 skeleton marker; replaced by the snapshot core in CP2.
+// ---------------------------------------------------------------------------
+// Constants and errors
+// ---------------------------------------------------------------------------
+
+pub const FORMAT_VERSION: u64 = 1u64;
+pub const MAX_PATH_BYTES: u64 = 4096u64;
+pub const MAX_MESSAGE_BYTES: u64 = 4096u64;
+pub const MAX_ACTOR_BYTES: u64 = 128u64;
+pub const MAX_PARENTS: u64 = 2u64;
+pub const CHECKPOINT_DOMAIN_ID: str = "bline.checkpoint.id.v1";
+pub const CHECKPOINT_DOMAIN_SIG: str = "bline.checkpoint.sig.v1";
+pub const KEY_DOMAIN_ID: str = "bline.key.v1";
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidFormat,
+    UnsupportedVersion,
+    InvalidPath,
+    ReservedPath,
+    DuplicatePath,
+    UnsortedEntries,
+    InvalidEntry,
+    InvalidManifestId,
+    InvalidSignatureField,
+    InvalidCheckpoint,
+    InvalidParents,
+    InvalidActor,
+    InvalidAuthor,
+    InvalidKind,
+    MessageTooLong,
+    DagDuplicateId,
+    DagMissingParent,
+    DagCycle,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    Empty,
+    TooLong,
+    BadByte,
+    Absolute,
+    Drive,
+    BadSegment,
+    Reserved,
+}
+
+// ---------------------------------------------------------------------------
+// Hex and byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn nibble_char(v: u8) -> u8 {
+    if v < 10u8 {
+        return 48u8 + v
+    }
+    return 97u8 + (v - 10u8)
+}
+
+/// Encodes bytes as lowercase hexadecimal.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out = ""
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        out.push_scalar(nibble_char(b >> 4u8).to_u32())
+        out.push_scalar(nibble_char(b & 15u8).to_u32())
+        i += 1u64
+    }
+    return out
+}
+
+priv fn lower_hex_value(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        return .Some(c - 48u8)
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return .Some(c - 97u8 + 10u8)
+    }
+    return .None
+}
+
+/// True when `s` is exactly `len` lowercase hexadecimal characters.
+pub fn is_lower_hex(s: str, len: u64) -> bool {
+    if s.len() != len {
+        return false
+    }
+    let i = 0u64
+    while i < len {
+        if lower_hex_value(s.byte(i)) is .None {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+/// Decodes lowercase hexadecimal; returns None for any other character.
+pub fn hex_decode(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2u64 != 0u64 {
+        return .None
+    }
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < s.len() {
+        let hi = lower_hex_value(s.byte(i))
+        let lo = lower_hex_value(s.byte(i + 1u64))
+        if hi is .Some(h) && lo is .Some(l) {
+            out.push((h << 4u8) | l)
+        } else {
+            return .None
+        }
+        i += 2u64
+    }
+    return .Some(out)
+}
+
+/// Returns a new byte buffer holding `domain`, a NUL separator, then `tail`.
+priv fn domain_bytes(domain: str, tail: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(domain)
+    out.push(0u8)
+    let i = 0u64
+    while i < tail.len() {
+        out.push(tail[i])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn hash_domain_bytes(domain: str, tail: [u8]) -> [u8; 32] {
+    let buf = domain_bytes(domain, tail)
+    return std.hash.blake3(buf)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical paths
+// ---------------------------------------------------------------------------
+
+pub fn is_alpha_byte(c: u8) -> bool {
+    return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c + 32u8
+    }
+    return c
+}
+
+priv fn segment_ci_eq(seg: str, lower: str) -> bool {
+    if seg.len() != lower.len() {
+        return false
+    }
+    let i = 0u64
+    while i < seg.len() {
+        if ascii_lower(seg.byte(i)) != lower.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+/// True for `.bline` or `.git` in any ASCII casing.
+pub fn is_reserved_segment(seg: str) -> bool {
+    return segment_ci_eq(seg, ".bline") || segment_ci_eq(seg, ".git")
+}
+
+/// Checks a portable canonical relative path: UTF-8 `/` separators, no empty,
+/// `.`, `..`, drive, NUL/control/backslash bytes, and no reserved component.
+pub fn check_path(path: str) -> Option<PathError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Some(PathError.Empty)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Some(PathError.TooLong)
+    }
+    let b0 = path.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 {
+        return .Some(PathError.Absolute)
+    }
+    if n >= 2u64 && is_alpha_byte(b0) && path.byte(1u64) == 58u8 {
+        return .Some(PathError.Drive)
+    }
+    let i = 0u64
+    while i < n {
+        let c = path.byte(i)
+        if c < 32u8 || c == 127u8 || c == 92u8 {
+            return .Some(PathError.BadByte)
+        }
+        i += 1u64
+    }
+    let start = 0u64
+    while start <= n {
+        let end = find_next_slash(path, start)
+        let seg = path[start..end]
+        if seg.len() == 0u64 {
+            return .Some(PathError.BadSegment)
+        }
+        if seg.len() == 1u64 && seg.byte(0u64) == 46u8 {
+            return .Some(PathError.BadSegment)
+        }
+        if seg.len() == 2u64 && seg.byte(0u64) == 46u8 && seg.byte(1u64) == 46u8 {
+            return .Some(PathError.BadSegment)
+        }
+        if is_reserved_segment(seg) {
+            return .Some(PathError.Reserved)
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+    }
+    return .None
+}
+
+/// True when the path is safe and contains no reserved component.
+pub fn is_safe_path(path: str) -> bool {
+    return check_path(path) is .None
+}
+
+/// True when any path component is `.bline` or `.git` (any ASCII casing).
+pub fn is_hard_excluded(path: str) -> bool {
+    let n = path.len()
+    let start = 0u64
+    while start <= n {
+        let end = find_next_slash(path, start)
+        if is_reserved_segment(path[start..end]) {
+            return true
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+    }
+    return false
+}
+
+priv fn find_next_slash(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != 47u8 {
+        i += 1u64
+    }
+    return i
+}
+
+priv fn path_cmp(a: str, b: str) -> i32 {
+    let n = a.len()
+    let m = b.len()
+    let lim = if n < m { n } else { m }
+    let i = 0u64
+    while i < lim {
+        let ac = a.byte(i)
+        let bc = b.byte(i)
+        if ac < bc {
+            return -1
+        }
+        if ac > bc {
+            return 1
+        }
+        i += 1u64
+    }
+    if n < m {
+        return -1
+    }
+    if n > m {
+        return 1
+    }
+    return 0
+}
+
+priv fn basename(rel: str) -> str {
+    let i = rel.len()
+    while i > 0u64 && rel.byte(i - 1u64) != 47u8 {
+        i -= 1u64
+    }
+    return rel[i..rel.len()]
+}
+
+// ---------------------------------------------------------------------------
+// Ignore rules (hard excludes, config globs, .gitignore subset)
+// ---------------------------------------------------------------------------
+
+/// A single ignore rule. `base` is the root-relative directory containing the
+/// `.gitignore` (empty for root/config globs). Supports `*`, `?`, `**`,
+/// negation, leading `/` anchoring, and trailing `/` directory-only rules.
+@derive(Eq, Show)
+pub struct IgnoreRule {
+    pub base: str,
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub has_slash: bool,
+}
+
+@derive(Eq, Show)
+pub struct IgnoreMatcher {
+    pub globs: Vec<IgnoreRule>,
+    pub rules: Vec<IgnoreRule>,
+}
+
+priv fn glob_rec(p: str, pi: u64, t: str, ti: u64) -> bool {
+    let pn = p.len()
+    let tn = t.len()
+    if pi >= pn {
+        return ti >= tn
+    }
+    let pc = p.byte(pi)
+    if pc == 42u8 {
+        let is_double = pi + 1u64 < pn && p.byte(pi + 1u64) == 42u8
+        if is_double {
+            let mut_next = pi + 2u64
+            while mut_next < pn && p.byte(mut_next) == 42u8 {
+                mut_next += 1u64
+            }
+            if mut_next < pn && p.byte(mut_next) == 47u8 {
+                if glob_rec(p, mut_next + 1u64, t, ti) {
+                    return true
+                }
+                let j = ti
+                while j < tn {
+                    if t.byte(j) == 47u8 && glob_rec(p, mut_next + 1u64, t, j + 1u64) {
+                        return true
+                    }
+                    j += 1u64
+                }
+                return false
+            }
+            let j = ti
+            while j <= tn {
+                if glob_rec(p, mut_next, t, j) {
+                    return true
+                }
+                j += 1u64
+            }
+            return false
+        }
+        let j = ti
+        while j <= tn {
+            if glob_rec(p, pi + 1u64, t, j) {
+                return true
+            }
+            if j < tn && t.byte(j) == 47u8 {
+                return false
+            }
+            j += 1u64
+        }
+        return false
+    }
+    if pc == 63u8 {
+        if ti >= tn || t.byte(ti) == 47u8 {
+            return false
+        }
+        return glob_rec(p, pi + 1u64, t, ti + 1u64)
+    }
+    if ti >= tn {
+        return false
+    }
+    if pc != t.byte(ti) {
+        return false
+    }
+    return glob_rec(p, pi + 1u64, t, ti + 1u64)
+}
+
+/// Matches a gitignore-style glob against a relative path.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    return glob_rec(pattern, 0u64, text, 0u64)
+}
+
+/// Parses one gitignore line. Returns None for blanks/comments/invalid lines.
+pub fn parse_ignore_rule(base: str, line: str) -> Option<IgnoreRule> {
+    let trimmed = line.trim()
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) == 35u8 {
+        return .None
+    }
+    let mut_text = trimmed
+    let negated = trimmed.byte(0u64) == 33u8
+    if negated {
+        mut_text = trimmed[1u64..trimmed.len()]
+        if mut_text.len() == 0u64 {
+            return .None
+        }
+    }
+    let anchored = mut_text.byte(0u64) == 47u8
+    if anchored {
+        mut_text = mut_text[1u64..mut_text.len()]
+        if mut_text.len() == 0u64 {
+            return .None
+        }
+    }
+    let dir_only = false
+    if mut_text.len() > 0u64 && mut_text.byte(mut_text.len() - 1u64) == 47u8 {
+        dir_only = true
+        mut_text = mut_text[0u64..mut_text.len() - 1u64]
+        if mut_text.len() == 0u64 {
+            return .None
+        }
+    }
+    if mut_text.len() == 0u64 {
+        return .None
+    }
+    let has_slash = contains_slash(mut_text)
+    if base.len() > 0u64 && check_path(base) is .Some(_e) {
+        return .None
+    }
+    return .Some(IgnoreRule {
+        base: base.clone(),
+        pattern: mut_text.clone(),
+        negated: negated,
+        dir_only: dir_only,
+        anchored: anchored || has_slash,
+        has_slash: has_slash,
+    })
+}
+
+priv fn contains_slash(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 47u8 {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// Root matcher with hard excludes, config ignore globs, and parsed rules.
+pub fn IgnoreMatcher.new(ignore_globs: Vec<str>) -> IgnoreMatcher {
+    let globs = Vec.new<IgnoreRule>()
+    for g in ignore_globs {
+        let parsed = parse_ignore_rule("", g)
+        if parsed is .Some(rule) {
+            globs.push(rule)
+        }
+    }
+    return IgnoreMatcher { globs: globs, rules: Vec.new<IgnoreRule>() }
+}
+
+/// Adds all rules from a `.gitignore` located in root-relative `base_dir`.
+pub fn IgnoreMatcher.add_gitignore(matcher: IgnoreMatcher, base_dir: str, content: str) -> IgnoreMatcher {
+    let base = base_dir.trim().clone()
+    let extra = Vec.new<IgnoreRule>()
+    if base.len() == 0u64 || check_path(base) is .None {
+        for line in content.lines() {
+            let parsed = parse_ignore_rule(base, line)
+            if parsed is .Some(rule) {
+                extra.push(rule)
+            }
+        }
+    }
+    let rules = matcher.rules.clone()
+    for rule in extra {
+        rules.push(rule.clone())
+    }
+    return IgnoreMatcher { globs: matcher.globs.clone(), rules: rules }
+}
+
+priv fn rel_under_base(rule: IgnoreRule, path: str) -> Option<str> {
+    if rule.base.len() == 0u64 {
+        return .Some(path.clone())
+    }
+    let bl = rule.base.len()
+    if path.len() <= bl + 1u64 {
+        return .None
+    }
+    if path.byte(bl) != 47u8 {
+        return .None
+    }
+    let prefix = path[0u64..bl]
+    if prefix != rule.base {
+        return .None
+    }
+    return .Some(path[bl + 1u64..path.len()].clone())
+}
+
+priv fn rule_candidate_matches(rule: IgnoreRule, candidate: str) -> bool {
+    if rule.anchored || rule.has_slash {
+        return glob_match(rule.pattern, candidate)
+    }
+    return glob_match(rule.pattern, basename(candidate))
+}
+
+priv fn rule_matches(rule: IgnoreRule, path: str, is_dir: bool) -> bool {
+    let rel_opt = rel_under_base(rule, path)
+    if rel_opt is .None {
+        return false
+    }
+    let .Some(rel) = rel_opt else { return false }
+    if rel.len() == 0u64 {
+        return false
+    }
+    let n = rel.len()
+    if !rule.dir_only {
+        if rule_candidate_matches(rule, rel) {
+            return true
+        }
+    } else if is_dir && rule_candidate_matches(rule, rel) {
+        return true
+    }
+    let i = 0u64
+    while i < n {
+        if rel.byte(i) == 47u8 {
+            let prefix = rel[0u64..i]
+            if rule_candidate_matches(rule, prefix) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// True when `path` is hard-excluded, matched by a config glob, or ignored by
+/// the ordered `.gitignore` rules. A nested rule's base limits its scope.
+pub fn IgnoreMatcher.is_ignored(matcher: IgnoreMatcher, path: str, is_dir: bool) -> bool {
+    if is_hard_excluded(path) {
+        return true
+    }
+    for g in matcher.globs {
+        if rule_matches(g, path, is_dir) {
+            return true
+        }
+    }
+    let ignored = false
+    for r in matcher.rules {
+        if rule_matches(r, path, is_dir) {
+            ignored = !r.negated
+        }
+    }
+    return ignored
+}
+
+// ---------------------------------------------------------------------------
+// Canonical manifests and blobs
+// ---------------------------------------------------------------------------
+
+/// One regular file in a manifest. `path` is declared first so derived `Ord`
+/// sorts by canonical path bytes.
+@derive(Eq, Ord, Show)
+pub struct ManifestEntry {
+    pub path: str,
+    pub blob: str,
+    pub size: u64,
+    pub executable: bool,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ManifestEntryWire {
+    priv blob: str,
+    priv executable: bool,
+    priv path: str,
+    priv size: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ManifestWire {
+    priv entries: Vec<ManifestEntryWire>,
+    priv version: u64,
+}
+
+/// Canonical manifest: `version` plus entries sorted by path bytes.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub version: u64,
+    pub entries: Vec<ManifestEntry>,
+}
+
+/// Content address of raw file bytes: lowercase hex BLAKE3-256.
+pub fn blob_id(bytes: [u8]) -> str {
+    return hex_encode(std.hash.blake3(bytes))
+}
+
+/// Key id fingerprint for a 64-char lowercase hex Ed25519 public key.
+pub fn signing_key_id(signing_key: str) -> Option<str> {
+    if !is_lower_hex(signing_key, 64u64) {
+        return .None
+    }
+    let key_bytes = hex_decode(signing_key)
+    if key_bytes is .None {
+        return .None
+    }
+    let .Some(kb) = key_bytes else { return .None }
+    if kb.len() != 32u64 {
+        return .None
+    }
+    return .Some(hex_encode(hash_domain_bytes(KEY_DOMAIN_ID, kb)))
+}
+
+pub fn Manifest.empty() -> Manifest {
+    return Manifest { version: FORMAT_VERSION, entries: Vec.new<ManifestEntry>() }
+}
+
+/// Builds a sorted manifest from arbitrary entries (paths are not validated).
+pub fn make_manifest(entries: Vec<ManifestEntry>) -> Manifest {
+    let sorted = entries.clone()
+    sorted.sort()
+    return Manifest { version: FORMAT_VERSION, entries: sorted }
+}
+
+/// Validates version, paths, blob ids, ordering, and uniqueness.
+pub fn validate_manifest(manifest: Manifest) -> Option<Error> {
+    if manifest.version != FORMAT_VERSION {
+        return .Some(Error.UnsupportedVersion)
+    }
+    let i = 0u64
+    while i < manifest.entries.len() {
+        let e = manifest.entries[i]
+        if check_path(e.path) is .Some(pe) {
+            if pe == PathError.Reserved {
+                return .Some(Error.ReservedPath)
+            }
+            return .Some(Error.InvalidPath)
+        }
+        if !is_lower_hex(e.blob, 64u64) {
+            return .Some(Error.InvalidEntry)
+        }
+        if i > 0u64 {
+            let prev = manifest.entries[i - 1u64]
+            let c = path_cmp(prev.path, e.path)
+            if c == 0 {
+                return .Some(Error.DuplicatePath)
+            }
+            if c > 0 {
+                return .Some(Error.UnsortedEntries)
+            }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn to_entry_wire(e: ManifestEntry) -> ManifestEntryWire {
+    return ManifestEntryWire {
+        blob: e.blob.clone(),
+        executable: e.executable,
+        path: e.path.clone(),
+        size: e.size,
+    }
+}
+
+priv fn from_entry_wire(w: ManifestEntryWire) -> ManifestEntry {
+    return ManifestEntry {
+        path: w.path.clone(),
+        blob: w.blob.clone(),
+        size: w.size,
+        executable: w.executable,
+    }
+}
+
+priv fn to_manifest_wire(m: Manifest) -> ManifestWire {
+    let wires = Vec.with_capacity<ManifestEntryWire>(m.entries.len())
+    for e in m.entries {
+        wires.push(to_entry_wire(e))
+    }
+    return ManifestWire { entries: wires, version: m.version }
+}
+
+/// Canonical JSON bytes of a manifest.
+pub fn encode_manifest(manifest: Manifest) -> str fails { Error } {
+    if validate_manifest(manifest.clone()) is .Some(err) {
+        fail err
+    }
+    return std.json.encode(to_manifest_wire(manifest))
+}
+
+/// Decodes canonical manifest JSON; rejects non-canonical input.
+pub fn decode_manifest(text: str) -> Manifest fails { Error } {
+    let wire: ManifestWire = try {
+        std.json.decode(text)?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidFormat }
+    }
+    let entries = Vec.with_capacity<ManifestEntry>(wire.entries.len())
+    for w in wire.entries {
+        entries.push(from_entry_wire(w))
+    }
+    let manifest = Manifest { version: wire.version, entries: entries }
+    if validate_manifest(manifest.clone()) is .Some(err) {
+        fail err
+    }
+    let canonical = encode_manifest(manifest.clone())?
+    if canonical != text {
+        fail Error.InvalidFormat
+    }
+    return manifest
+}
+
+/// Manifest id: lowercase hex BLAKE3 of canonical manifest bytes.
+pub fn manifest_id(manifest: Manifest) -> str fails { Error } {
+    let canonical = encode_manifest(manifest)?
+    let bytes: [u8] = canonical
+    return hex_encode(std.hash.blake3(bytes))
+}
+
+@derive(Eq, Show)
+pub struct DiffPlan {
+    pub added: Vec<ManifestEntry>,
+    pub modified: Vec<ManifestEntry>,
+    pub deleted: Vec<ManifestEntry>,
+    pub unchanged: u64,
+}
+
+/// Entry-level diff between two sorted manifests. Modified entries hold the
+/// target entry; deleted entries hold the source entry (for tombstones).
+pub fn diff_manifests(from: Manifest, to: Manifest) -> DiffPlan {
+    let added = Vec.new<ManifestEntry>()
+    let modified = Vec.new<ManifestEntry>()
+    let deleted = Vec.new<ManifestEntry>()
+    let mut_unchanged = 0u64
+    let mut_i = 0u64
+    let mut_j = 0u64
+    while mut_i < from.entries.len() && mut_j < to.entries.len() {
+        let a = from.entries[mut_i]
+        let b = to.entries[mut_j]
+        let c = path_cmp(a.path, b.path)
+        if c == 0u64.to_i32() {
+            if a.blob == b.blob && a.size == b.size && a.executable == b.executable {
+                mut_unchanged += 1u64
+            } else {
+                modified.push(b.clone())
+            }
+            mut_i += 1u64
+            mut_j += 1u64
+        } else if c < 0 {
+            deleted.push(a.clone())
+            mut_i += 1u64
+        } else {
+            added.push(b.clone())
+            mut_j += 1u64
+        }
+    }
+    while mut_i < from.entries.len() {
+        deleted.push(from.entries[mut_i].clone())
+        mut_i += 1u64
+    }
+    while mut_j < to.entries.len() {
+        added.push(to.entries[mut_j].clone())
+        mut_j += 1u64
+    }
+    return DiffPlan {
+        added: added,
+        modified: modified,
+        deleted: deleted,
+        unchanged: mut_unchanged,
+    }
+}
+
+priv fn contains_path(entries: Vec<ManifestEntry>, path: str) -> bool {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].path == path {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// Applies a diff plan to a manifest (set algebra helper).
+pub fn apply_diff(from: Manifest, plan: DiffPlan) -> Manifest {
+    let out = Vec.new<ManifestEntry>()
+    for e in from.entries {
+        if contains_path(plan.deleted, e.path) || contains_path(plan.modified, e.path) {
+        } else {
+            out.push(e.clone())
+        }
+    }
+    for e in plan.modified {
+        out.push(e.clone())
+    }
+    for e in plan.added {
+        out.push(e.clone())
+    }
+    return make_manifest(out)
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint payloads, signed envelopes, ids, and signing bytes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CheckpointKind {
+    Initial,
+    Manual,
+    AutoWrite,
+    PreRestore,
+    Rewind,
+    Merge,
+    AutoSync,
+}
+
+pub fn checkpoint_kind_wire(kind: CheckpointKind) -> str {
+    if kind == CheckpointKind.Initial {
+        return "initial"
+    }
+    if kind == CheckpointKind.Manual {
+        return "manual"
+    }
+    if kind == CheckpointKind.AutoWrite {
+        return "auto_write"
+    }
+    if kind == CheckpointKind.PreRestore {
+        return "pre_restore"
+    }
+    if kind == CheckpointKind.Rewind {
+        return "rewind"
+    }
+    if kind == CheckpointKind.Merge {
+        return "merge"
+    }
+    return "auto_sync"
+}
+
+pub fn parse_checkpoint_kind(wire: str) -> Option<CheckpointKind> {
+    if wire == "initial" {
+        return .Some(CheckpointKind.Initial)
+    }
+    if wire == "manual" {
+        return .Some(CheckpointKind.Manual)
+    }
+    if wire == "auto_write" {
+        return .Some(CheckpointKind.AutoWrite)
+    }
+    if wire == "pre_restore" {
+        return .Some(CheckpointKind.PreRestore)
+    }
+    if wire == "rewind" {
+        return .Some(CheckpointKind.Rewind)
+    }
+    if wire == "merge" {
+        return .Some(CheckpointKind.Merge)
+    }
+    if wire == "auto_sync" {
+        return .Some(CheckpointKind.AutoSync)
+    }
+    return .None
+}
+
+@derive(Eq, Show)
+pub struct CheckpointAuthor {
+    pub key_id: str,
+    pub signing_key: str,
+}
+
+/// Signed checkpoint payload. Field declaration order is canonical JSON order.
+@derive(Eq, Show)
+pub struct CheckpointPayload {
+    pub actor: str,
+    pub author: CheckpointAuthor,
+    pub created_at_ms: u64,
+    pub kind: CheckpointKind,
+    pub manifest: str,
+    pub message: str,
+    pub parents: Vec<str>,
+    pub version: u64,
+}
+
+@derive(Eq, Show)
+pub struct SignedCheckpoint {
+    pub payload: CheckpointPayload,
+    pub signature: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AuthorWire {
+    priv key_id: str,
+    priv signing_key: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct PayloadWire {
+    priv actor: str,
+    priv author: AuthorWire,
+    priv created_at_ms: u64,
+    priv kind: str,
+    priv manifest: str,
+    priv message: str,
+    priv parents: Vec<str>,
+    priv version: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SignedWire {
+    priv payload: PayloadWire,
+    priv signature: str,
+}
+
+priv fn has_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// Structural validation: versions, hex ids, author binding, actor/message
+/// bounds, parent count/shape, and duplicate parents.
+pub fn validate_checkpoint_payload(p: CheckpointPayload) -> Option<Error> {
+    if p.version != FORMAT_VERSION {
+        return .Some(Error.UnsupportedVersion)
+    }
+    if !is_lower_hex(p.manifest, 64u64) {
+        return .Some(Error.InvalidManifestId)
+    }
+    if !is_lower_hex(p.author.signing_key, 64u64) || !is_lower_hex(p.author.key_id, 64u64) {
+        return .Some(Error.InvalidAuthor)
+    }
+    let derived = signing_key_id(p.author.signing_key)
+    let .Some(derived_id) = derived else { return .Some(Error.InvalidAuthor) }
+    if derived_id != p.author.key_id {
+        return .Some(Error.InvalidAuthor)
+    }
+    if p.actor.len() == 0u64 || p.actor.len() > MAX_ACTOR_BYTES || has_nul(p.actor) {
+        return .Some(Error.InvalidActor)
+    }
+    if p.message.len() > MAX_MESSAGE_BYTES {
+        return .Some(Error.MessageTooLong)
+    }
+    if has_nul(p.message) {
+        return .Some(Error.InvalidCheckpoint)
+    }
+    let pc = p.parents.len()
+    let i = 0u64
+    while i < pc {
+        if !is_lower_hex(p.parents[i], 64u64) {
+            return .Some(Error.InvalidParents)
+        }
+        let j = i + 1u64
+        while j < pc {
+            if p.parents[i] == p.parents[j] {
+                return .Some(Error.InvalidParents)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if p.kind == CheckpointKind.Initial {
+        if pc != 0u64 {
+            return .Some(Error.InvalidParents)
+        }
+    } else if p.kind == CheckpointKind.Merge {
+        if pc != 2u64 {
+            return .Some(Error.InvalidParents)
+        }
+    } else if pc != 1u64 {
+        return .Some(Error.InvalidParents)
+    }
+    return .None
+}
+
+priv fn to_author_wire(a: CheckpointAuthor) -> AuthorWire {
+    return AuthorWire { key_id: a.key_id.clone(), signing_key: a.signing_key.clone() }
+}
+
+priv fn from_author_wire(w: AuthorWire) -> CheckpointAuthor {
+    return CheckpointAuthor { key_id: w.key_id.clone(), signing_key: w.signing_key.clone() }
+}
+
+priv fn to_payload_wire(p: CheckpointPayload) -> PayloadWire {
+    return PayloadWire {
+        actor: p.actor.clone(),
+        author: to_author_wire(p.author),
+        created_at_ms: p.created_at_ms,
+        kind: checkpoint_kind_wire(p.kind).clone(),
+        manifest: p.manifest.clone(),
+        message: p.message.clone(),
+        parents: p.parents.clone(),
+        version: p.version,
+    }
+}
+
+priv fn from_payload_wire(w: PayloadWire) -> CheckpointPayload fails { Error } {
+    let kind_opt = parse_checkpoint_kind(w.kind)
+    let .Some(kind) = kind_opt else { fail Error.InvalidKind }
+    return CheckpointPayload {
+        actor: w.actor.clone(),
+        author: from_author_wire(w.author),
+        created_at_ms: w.created_at_ms,
+        kind: kind,
+        manifest: w.manifest.clone(),
+        message: w.message.clone(),
+        parents: w.parents.clone(),
+        version: w.version,
+    }
+}
+
+/// Canonical JSON of a checkpoint payload (validates first).
+pub fn encode_checkpoint_payload(p: CheckpointPayload) -> str fails { Error } {
+    if validate_checkpoint_payload(p.clone()) is .Some(err) {
+        fail err
+    }
+    return std.json.encode(to_payload_wire(p))
+}
+
+/// Decodes canonical payload JSON; rejects non-canonical input.
+pub fn decode_checkpoint_payload(text: str) -> CheckpointPayload fails { Error } {
+    let wire: PayloadWire = try {
+        std.json.decode(text)?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidFormat }
+    }
+    let payload = from_payload_wire(wire)?
+    if validate_checkpoint_payload(payload.clone()) is .Some(err) {
+        fail err
+    }
+    let canonical = encode_checkpoint_payload(payload.clone())?
+    if canonical != text {
+        fail Error.InvalidFormat
+    }
+    return payload
+}
+
+/// Checkpoint id: BLAKE3("bline.checkpoint.id.v1" || NUL || canonical JSON).
+pub fn checkpoint_id(p: CheckpointPayload) -> str fails { Error } {
+    let canonical = encode_checkpoint_payload(p)?
+    let cb: [u8] = canonical
+    return hex_encode(hash_domain_bytes(CHECKPOINT_DOMAIN_ID, cb))
+}
+
+/// Bytes to sign/verify: "bline.checkpoint.sig.v1" || NUL || canonical JSON.
+pub fn checkpoint_signing_bytes(p: CheckpointPayload) -> Vec<u8> fails { Error } {
+    let canonical = encode_checkpoint_payload(p)?
+    let cb: [u8] = canonical
+    return domain_bytes(CHECKPOINT_DOMAIN_SIG, cb)
+}
+
+/// Canonical signed envelope JSON `{payload, signature}`.
+pub fn encode_signed_checkpoint(sc: SignedCheckpoint) -> str fails { Error } {
+    if validate_checkpoint_payload(sc.payload.clone()) is .Some(err) {
+        fail err
+    }
+    if !is_lower_hex(sc.signature, 128u64) {
+        fail Error.InvalidSignatureField
+    }
+    let wire = SignedWire {
+        payload: to_payload_wire(sc.payload),
+        signature: sc.signature.clone(),
+    }
+    return std.json.encode(wire)
+}
+
+/// Decodes canonical signed envelope JSON; rejects non-canonical input.
+pub fn decode_signed_checkpoint(text: str) -> SignedCheckpoint fails { Error } {
+    let wire: SignedWire = try {
+        std.json.decode(text)?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.InvalidFormat }
+    }
+    let payload = from_payload_wire(wire.payload)?
+    if validate_checkpoint_payload(payload.clone()) is .Some(err) {
+        fail err
+    }
+    let sc = SignedCheckpoint { payload: payload, signature: wire.signature.clone() }
+    let canonical = encode_signed_checkpoint(sc.clone())?
+    if canonical != text {
+        fail Error.InvalidFormat
+    }
+    return sc
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint DAG: validation, first-parent line, ancestry, lowest common ancestors
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Hash)
+pub struct CheckpointRef {
+    pub id: str,
+    pub parents: Vec<str>,
+}
+
+priv fn dag_index(nodes: Vec<CheckpointRef>, id: str) -> Option<u64> {
+    let i = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Validates unique valid ids, parent existence, and acyclicity.
+pub fn validate_dag(nodes: Vec<CheckpointRef>) -> Option<Error> {
+    let i = 0u64
+    while i < nodes.len() {
+        if !is_lower_hex(nodes[i].id, 64u64) {
+            return .Some(Error.DagDuplicateId)
+        }
+        let j = i + 1u64
+        while j < nodes.len() {
+            if nodes[i].id == nodes[j].id {
+                return .Some(Error.DagDuplicateId)
+            }
+            j += 1u64
+        }
+        for pid in nodes[i].parents {
+            if !is_lower_hex(pid, 64u64) {
+                return .Some(Error.DagMissingParent)
+            }
+            if dag_index(nodes, pid) is .None {
+                return .Some(Error.DagMissingParent)
+            }
+        }
+        i += 1u64
+    }
+    let color = Vec.new<u8>()
+    let k = 0u64
+    while k < nodes.len() {
+        color.push(0u8)
+        k += 1u64
+    }
+    let idx = 0u64
+    while idx < nodes.len() {
+        if dag_visit(nodes, idx, mut color) {
+            return .Some(Error.DagCycle)
+        }
+        idx += 1u64
+    }
+    return .None
+}
+
+// Returns true when a cycle is found. color: 0 unvisited, 1 visiting, 2 done.
+priv fn dag_visit(nodes: Vec<CheckpointRef>, idx: u64, mut color: Vec<u8>) -> bool {
+    if color[idx] == 1u8 {
+        return true
+    }
+    if color[idx] == 2u8 {
+        return false
+    }
+    color[idx] = 1u8
+    for pid in nodes[idx].parents {
+        let pi_opt = dag_index(nodes, pid)
+        if pi_opt is .Some(pi) {
+            if dag_visit(nodes, pi, mut color) {
+                return true
+            }
+        }
+    }
+    color[idx] = 2u8
+    return false
+}
+
+/// All nodes reachable from `start` through parents, including `start`.
+/// Returns None when `start` is unknown or a parent is missing.
+pub fn dag_ancestors(nodes: Vec<CheckpointRef>, start: str) -> Option<Vec<str>> {
+    if dag_index(nodes, start) is .None {
+        return .None
+    }
+    let seen = Vec.new<str>()
+    let stack = Vec.new<str>()
+    stack.push(start.clone())
+    while stack.len() > 0u64 {
+        let cur = stack[stack.len() - 1u64].clone()
+        let _popped = stack.pop() ?? ""
+        if !seen.contains(cur.clone()) {
+            seen.push(cur.clone())
+        }
+        let idx_opt = dag_index(nodes, cur)
+        let .Some(idx) = idx_opt else { return .None }
+        for pid in nodes[idx].parents {
+            if dag_index(nodes, pid) is .None {
+                return .None
+            }
+            if !seen.contains(pid.clone()) {
+                stack.push(pid.clone())
+            }
+        }
+    }
+    seen.sort()
+    return .Some(seen)
+}
+
+/// True when `ancestor` is reachable from `descendant` (reflexively).
+pub fn dag_is_ancestor(nodes: Vec<CheckpointRef>, ancestor: str, descendant: str) -> bool {
+    let anc_opt = dag_ancestors(nodes, descendant)
+    let .Some(anc) = anc_opt else { return false }
+    return anc.contains(ancestor)
+}
+
+/// First-parent line from `from` newest to oldest. Stops before a missing parent.
+pub fn dag_first_parent_line(nodes: Vec<CheckpointRef>, from: str) -> Option<Vec<str>> {
+    if dag_index(nodes, from) is .None {
+        return .None
+    }
+    let line = Vec.new<str>()
+    let mut_cur = from.clone()
+    while dag_index(nodes, mut_cur) is .Some(idx) {
+        if line.contains(mut_cur.clone()) {
+            break
+        }
+        line.push(mut_cur.clone())
+        let node = nodes[idx].clone()
+        if node.parents.len() == 0u64 {
+            break
+        }
+        mut_cur = node.parents[0u64].clone()
+    }
+    return .Some(line)
+}
+
+/// Maximal common ancestors of `a` and `b` (all LCA candidates), sorted.
+/// Returns None when either node or an ancestor link is missing.
+pub fn dag_lowest_common_ancestors(nodes: Vec<CheckpointRef>, a: str, b: str) -> Option<Vec<str>> {
+    let a_opt = dag_ancestors(nodes, a)
+    let b_opt = dag_ancestors(nodes, b)
+    let .Some(aa) = a_opt else { return .None }
+    let .Some(bb) = b_opt else { return .None }
+    let common = Vec.new<str>()
+    for x in aa {
+        if bb.contains(x.clone()) {
+            common.push(x.clone())
+        }
+    }
+    let result = Vec.new<str>()
+    for c in common.clone() {
+        let mut_is_below = false
+        for d in common.clone() {
+            if c != d && dag_is_ancestor(nodes, c, d) {
+                mut_is_below = true
+            }
+        }
+        if !mut_is_below {
+            result.push(c.clone())
+        }
+    }
+    result.sort()
+    return .Some(result)
+}
+
+// ---------------------------------------------------------------------------
+// Entry-level three-way merge planning
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MergeAction {
+    Ours,
+    Theirs,
+    Delete,
+    None,
+    Conflict,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MergeConflict {
+    BothAdded,
+    BothModified,
+    ModifyDeleteOursDeleted,
+    ModifyDeleteTheirsDeleted,
+    Executable,
+}
+
+@derive(Eq, Show)
+pub struct MergeOp {
+    pub path: str,
+    pub action: MergeAction,
+    pub conflict: Option<MergeConflict>,
+}
+
+@derive(Eq, Show)
+pub struct MergePlan {
+    pub ops: Vec<MergeOp>,
+}
+
+priv fn find_entry(manifest: Manifest, path: str) -> Option<ManifestEntry> {
+    let i = 0u64
+    while i < manifest.entries.len() {
+        if manifest.entries[i].path == path {
+            return .Some(manifest.entries[i].clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn classify_merge(
+    path: str,
+    base: Option<ManifestEntry>,
+    ours: Option<ManifestEntry>,
+    theirs: Option<ManifestEntry>,
+) -> MergeOp {
+    // Both sides identical (present or absent): keep ours / nothing to do.
+    if ours == theirs {
+        if ours is .Some(_e) {
+            return MergeOp { path: path.clone(), action: MergeAction.Ours, conflict: .None }
+        }
+        return MergeOp { path: path.clone(), action: MergeAction.None, conflict: .None }
+    }
+    // Ours unchanged relative to base: take theirs.
+    if base == ours {
+        if theirs is .Some(_e) {
+            return MergeOp { path: path.clone(), action: MergeAction.Theirs, conflict: .None }
+        }
+        return MergeOp { path: path.clone(), action: MergeAction.Delete, conflict: .None }
+    }
+    // Theirs unchanged relative to base: keep ours.
+    if base == theirs {
+        if ours is .Some(_e) {
+            return MergeOp { path: path.clone(), action: MergeAction.Ours, conflict: .None }
+        }
+        return MergeOp { path: path.clone(), action: MergeAction.Delete, conflict: .None }
+    }
+    // Both sides changed and differ.
+    if ours is .None {
+        return MergeOp {
+            path: path.clone(),
+            action: MergeAction.Conflict,
+            conflict: .Some(MergeConflict.ModifyDeleteOursDeleted),
+        }
+    }
+    if theirs is .None {
+        return MergeOp {
+            path: path.clone(),
+            action: MergeAction.Conflict,
+            conflict: .Some(MergeConflict.ModifyDeleteTheirsDeleted),
+        }
+    }
+    let .Some(oe) = ours else { return MergeOp { path: path.clone(), action: MergeAction.None, conflict: .None } }
+    let .Some(te) = theirs else { return MergeOp { path: path.clone(), action: MergeAction.None, conflict: .None } }
+    if oe.blob == te.blob && oe.size == te.size {
+        return MergeOp {
+            path: path.clone(),
+            action: MergeAction.Conflict,
+            conflict: .Some(MergeConflict.Executable),
+        }
+    }
+    if base is .None {
+        return MergeOp {
+            path: path.clone(),
+            action: MergeAction.Conflict,
+            conflict: .Some(MergeConflict.BothAdded),
+        }
+    }
+    return MergeOp {
+        path: path.clone(),
+        action: MergeAction.Conflict,
+        conflict: .Some(MergeConflict.BothModified),
+    }
+}
+
+/// Plans a path-sorted entry-level three-way merge over three sorted manifests.
+pub fn plan_merge(base: Manifest, ours: Manifest, theirs: Manifest) -> MergePlan {
+    let ops = Vec.new<MergeOp>()
+    let mut_i = 0u64
+    let mut_j = 0u64
+    let mut_k = 0u64
+    while mut_i < base.entries.len() || mut_j < ours.entries.len() || mut_k < theirs.entries.len() {
+        let mut_m = ""
+        if mut_i < base.entries.len() {
+            mut_m = base.entries[mut_i].path.clone()
+        }
+        if mut_j < ours.entries.len() {
+            let p = ours.entries[mut_j].path.clone()
+            if mut_m.len() == 0u64 || path_cmp(p.clone(), mut_m.clone()) < 0 {
+                mut_m = p
+            }
+        }
+        if mut_k < theirs.entries.len() {
+            let p = theirs.entries[mut_k].path.clone()
+            if mut_m.len() == 0u64 || path_cmp(p.clone(), mut_m.clone()) < 0 {
+                mut_m = p
+            }
+        }
+        let mut_b: Option<ManifestEntry> = .None
+        if mut_i < base.entries.len() && base.entries[mut_i].path == mut_m {
+            mut_b = .Some(base.entries[mut_i].clone())
+            mut_i += 1u64
+        }
+        let mut_o: Option<ManifestEntry> = .None
+        if mut_j < ours.entries.len() && ours.entries[mut_j].path == mut_m {
+            mut_o = .Some(ours.entries[mut_j].clone())
+            mut_j += 1u64
+        }
+        let mut_t: Option<ManifestEntry> = .None
+        if mut_k < theirs.entries.len() && theirs.entries[mut_k].path == mut_m {
+            mut_t = .Some(theirs.entries[mut_k].clone())
+            mut_k += 1u64
+        }
+        ops.push(classify_merge(mut_m, mut_b, mut_o, mut_t))
+    }
+    return MergePlan { ops: ops }
+}
+
+/// Materializes the final manifest for a conflict-free plan; None if any
+/// conflict remains, or an Ours/Theirs entry is missing from its side.
+pub fn materialize_clean_merge(ours: Manifest, theirs: Manifest, plan: MergePlan) -> Option<Manifest> {
+    let entries = Vec.new<ManifestEntry>()
+    for op in plan.ops {
+        if op.action == MergeAction.Conflict {
+            return .None
+        }
+        if op.action == MergeAction.Ours {
+            let e = find_entry(ours, op.path.clone())
+            let .Some(found) = e else { return .None }
+            entries.push(found)
+        } else if op.action == MergeAction.Theirs {
+            let e = find_entry(theirs, op.path.clone())
+            let .Some(found) = e else { return .None }
+            entries.push(found)
+        }
+    }
+    return .Some(make_manifest(entries))
+}
+
 pub fn core_ready() -> bool {
-    true
+    return true
 }

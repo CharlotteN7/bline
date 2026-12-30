@@ -1,0 +1,425 @@
+namespace bline.snapshot;
+
+// ---------------------------------------------------------------------------
+// Finite-state model of the checkpoint DAG, first-parent line, ancestry,
+// and lowest-common-ancestor operations. Nodes are indexed 0..3 internally and
+// mapped to 64-char lowercase hex ids when calling the real core functions.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum DagBug {
+    None,
+    IgnoreValidation,
+    DropLca,
+    DropSelfAncestor,
+    BadFirstParent,
+}
+
+@derive(Copy, Eq, Show)
+priv struct DagModel {
+    bug: DagBug,
+}
+
+@derive(std.Eq, std.Hash)
+priv struct DagState {
+    nodes: Vec<CheckpointRef>,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum DagAct {
+    AddRoot,
+    AddChild { parent: u8 },
+    AddMerge { a: u8, b: u8 },
+    Rewire { child: u8, parent: u8 },
+    RewireMerge { child: u8, a: u8, b: u8 },
+}
+
+priv fn dag_id(slot: u8) -> str {
+    let ch = if slot == 0u8 { "0" } else if slot == 1u8 { "1" } else if slot == 2u8 { "2" } else { "3" }
+    let out = ""
+    let i = 0u64
+    while i < 64u64 {
+        out.push(ch)
+        i += 1u64
+    }
+    return out
+}
+
+priv fn dag_init() -> DagState {
+    return DagState { nodes: Vec.new<CheckpointRef>() }
+}
+
+priv fn dag_index_of(nodes: Vec<CheckpointRef>, slot: u8) -> u8 {
+    let target = dag_id(slot)
+    let i = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == target {
+            return i.to_u8()
+        }
+        i += 1u64
+    }
+    return 255u8
+}
+
+priv fn with_parents(nodes: Vec<CheckpointRef>, slot: u8, parents: Vec<str>) -> Vec<CheckpointRef> {
+    let out = Vec.new<CheckpointRef>()
+    let target = dag_id(slot)
+    let i = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == target {
+            out.push(CheckpointRef { id: target.clone(), parents: parents.clone() })
+        } else {
+            out.push(nodes[i].clone())
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn dag_step(model: DagModel, state: DagState, act: DagAct) -> Option<DagState> {
+    let n = state.nodes.len()
+    if act is .AddRoot {
+        if n >= 4u64 {
+            return .None
+        }
+        let next = DagState { nodes: state.nodes.clone() }
+        next.nodes.push(CheckpointRef { id: dag_id(n.to_u8()), parents: Vec.new<str>() })
+        return .Some(next)
+    }
+    if act is .AddChild { parent } {
+        if n >= 4u64 || dag_index_of(state.nodes.clone(), parent) == 255u8 {
+            return .None
+        }
+        let next = DagState { nodes: state.nodes.clone() }
+        let parents = Vec.new<str>()
+        parents.push(dag_id(parent))
+        next.nodes.push(CheckpointRef { id: dag_id(n.to_u8()), parents: parents })
+        if validate_dag(next.nodes.clone()) is .Some(_err) {
+            if model.bug == DagBug.IgnoreValidation {
+                return .Some(next)
+            }
+            return .None
+        }
+        return .Some(next)
+    }
+    if act is .AddMerge { a, b } {
+        if n >= 4u64 || a == b || dag_index_of(state.nodes.clone(), a) == 255u8 || dag_index_of(state.nodes.clone(), b) == 255u8 {
+            return .None
+        }
+        let next = DagState { nodes: state.nodes.clone() }
+        let parents = Vec.new<str>()
+        parents.push(dag_id(a))
+        parents.push(dag_id(b))
+        next.nodes.push(CheckpointRef { id: dag_id(n.to_u8()), parents: parents })
+        if validate_dag(next.nodes.clone()) is .Some(_err) {
+            if model.bug == DagBug.IgnoreValidation {
+                return .Some(next)
+            }
+            return .None
+        }
+        return .Some(next)
+    }
+    if act is .Rewire { child, parent } {
+        if dag_index_of(state.nodes.clone(), child) == 255u8 || dag_index_of(state.nodes.clone(), parent) == 255u8 {
+            return .None
+        }
+        let parents = Vec.new<str>()
+        parents.push(dag_id(parent))
+        let next = DagState { nodes: with_parents(state.nodes.clone(), child, parents) }
+        if validate_dag(next.nodes.clone()) is .Some(_err) {
+            if model.bug == DagBug.IgnoreValidation {
+                return .Some(next)
+            }
+            return .None
+        }
+        return .Some(next)
+    }
+    if act is .RewireMerge { child, a, b } {
+        if a == b || dag_index_of(state.nodes.clone(), child) == 255u8 || dag_index_of(state.nodes.clone(), a) == 255u8 || dag_index_of(state.nodes.clone(), b) == 255u8 {
+            return .None
+        }
+        let parents = Vec.new<str>()
+        parents.push(dag_id(a))
+        parents.push(dag_id(b))
+        let next = DagState { nodes: with_parents(state.nodes.clone(), child, parents) }
+        if validate_dag(next.nodes.clone()) is .Some(_err) {
+            if model.bug == DagBug.IgnoreValidation {
+                return .Some(next)
+            }
+            return .None
+        }
+        return .Some(next)
+    }
+    return .None
+}
+
+// Buggy ancestor helper: real result minus the queried node itself.
+priv fn ancestors_checked(nodes: Vec<CheckpointRef>, id: str, bug: DagBug) -> Option<Vec<str>> {
+    let real = dag_ancestors(nodes.clone(), id.clone())
+    if bug == DagBug.DropSelfAncestor {
+        if real is .Some(list) {
+            let out = Vec.new<str>()
+            for x in list {
+                if x != id {
+                    out.push(x.clone())
+                }
+            }
+            return .Some(out)
+        }
+    }
+    return real
+}
+
+// Buggy first-parent helper: follows second parent for merge nodes.
+priv fn first_parent_checked(nodes: Vec<CheckpointRef>, from: str, bug: DagBug) -> Option<Vec<str>> {
+    if bug != DagBug.BadFirstParent {
+        return dag_first_parent_line(nodes, from)
+    }
+    if dag_ancestors(nodes, from) is .None {
+        return .None
+    }
+    let line = Vec.new<str>()
+    let cur = from.clone()
+    while dag_first_parent_line(nodes, cur) is .Some(probe) {
+        let _p = probe
+        if line.contains(cur.clone()) {
+            break
+        }
+        line.push(cur.clone())
+        let mut_found = false
+        let mut_next = cur.clone()
+        for node in nodes {
+            if node.id == cur {
+                mut_found = true
+                if node.parents.len() == 2u64 {
+                    mut_next = node.parents[1u64].clone()
+                } else if node.parents.len() == 1u64 {
+                    mut_next = node.parents[0u64].clone()
+                } else {
+                    mut_next = ""
+                }
+            }
+        }
+        if !mut_found || mut_next.len() == 0u64 {
+            break
+        }
+        let exists = dag_ancestors(nodes, mut_next)
+        if exists is .None {
+            break
+        }
+        cur = mut_next
+    }
+    return .Some(line)
+}
+
+// Buggy LCA helper: drops the last element whenever there are multiple LCAs.
+priv fn lcas_checked(nodes: Vec<CheckpointRef>, a: str, b: str, bug: DagBug) -> Option<Vec<str>> {
+    let real = dag_lowest_common_ancestors(nodes.clone(), a, b)
+    if bug == DagBug.DropLca {
+        if real is .Some(list) {
+            if list.len() > 1u64 {
+                let out = Vec.new<str>()
+                let i = 0u64
+                while i + 1u64 < list.len() {
+                    out.push(list[i].clone())
+                    i += 1u64
+                }
+                return .Some(out)
+            }
+        }
+    }
+    return real
+}
+
+priv fn dag_check(model: DagModel, s: DagState, mut out: Vec<verify.FailureId>) {
+    let nodes = s.nodes.clone()
+    let valid = validate_dag(nodes.clone()) is .None
+    if !valid {
+        out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("valid_dag")))
+    }
+    let i = 0u64
+    while i < nodes.len() {
+        let nid = nodes[i].id.clone()
+        let anc = ancestors_checked(nodes, nid, model.bug)
+        if anc is .Some(alist) {
+            // Every reachable node is included, including the query node itself.
+            if !alist.contains(nid.clone()) {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("ancestor_reflexive")))
+            }
+            // Every node in the ancestor list is actually an ancestor.
+            let j = 0u64
+            while j < alist.len() {
+                if !dag_is_ancestor(nodes, alist[j], nid) {
+                    out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("ancestor_sound")))
+                }
+                j += 1u64
+            }
+            // Every direct parent is an ancestor.
+            let k = 0u64
+            while k < nodes[i].parents.len() {
+                if !alist.contains(nodes[i].parents[k].clone()) {
+                    out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("parent_is_ancestor")))
+                }
+                k += 1u64
+            }
+        } else {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("ancestors_exist")))
+        }
+
+        // First-parent line matches the first-parent edges of every node.
+        let line_opt = first_parent_checked(nodes, nid, model.bug)
+        if line_opt is .Some(line) {
+            if line.len() == 0u64 || line[0u64] != nid {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("line_starts_at_node")))
+            }
+            let mut_k = 0u64
+            while mut_k < line.len() {
+                let line_id = line[mut_k].clone()
+                let mut_found = false
+                let mut_parents = Vec.new<str>()
+                for node in nodes {
+                    if node.id == line_id {
+                        mut_found = true
+                        mut_parents = node.parents.clone()
+                    }
+                }
+                if !mut_found {
+                    out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("line_nodes_exist")))
+                } else if mut_parents.len() == 0u64 {
+                    if mut_k + 1u64 != line.len() {
+                        out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("line_ends_at_root")))
+                    }
+                } else if mut_k + 1u64 >= line.len() || line[mut_k + 1u64] != mut_parents[0u64] {
+                    out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("line_follows_first_parent")))
+                }
+                mut_k += 1u64
+            }
+        } else {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("line_exists")))
+        }
+
+        // Pairwise LCA axioms: soundness, completeness, maximality.
+        let mut_j = 0u64
+        while mut_j < nodes.len() {
+            let a = nodes[i].id.clone()
+            let b = nodes[mut_j].id.clone()
+            let lca_opt = lcas_checked(nodes, a, b, model.bug)
+            if lca_opt is .Some(lcas) {
+                for l in lcas {
+                    if !dag_is_ancestor(nodes, l, a) || !dag_is_ancestor(nodes, l, b) {
+                        out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("lca_sound")))
+                    }
+                }
+                // Maximality: no distinct LCA is a proper ancestor of another.
+                let x = 0u64
+                while x < lcas.len() {
+                    let y = x + 1u64
+                    while y < lcas.len() {
+                        if dag_is_ancestor(nodes, lcas[x].clone(), lcas[y].clone()) || dag_is_ancestor(nodes, lcas[y].clone(), lcas[x].clone()) {
+                            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("lca_maximal")))
+                        }
+                        y += 1u64
+                    }
+                    x += 1u64
+                }
+                // Completeness: every common ancestor is below some returned LCA.
+                let mut_c = 0u64
+                while mut_c < nodes.len() {
+                    let c = nodes[mut_c].id.clone()
+                    if dag_is_ancestor(nodes, c, a) && dag_is_ancestor(nodes, c, b) {
+                        let mut_covered = false
+                        for l in lcas {
+                            if c == l || dag_is_ancestor(nodes, c, l) {
+                                mut_covered = true
+                            }
+                        }
+                        if !mut_covered {
+                            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("lca_complete")))
+                        }
+                    }
+                    mut_c += 1u64
+                }
+            } else {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("lca_exists")))
+            }
+            mut_j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+impl verify.Model<DagState, DagAct> for DagModel {
+    fn init(_m: Self, mut out: Vec<DagState>) {
+        out.push(dag_init())
+    }
+
+    fn actions(_m: Self, s: DagState, mut out: Vec<DagAct>) {
+        let n64 = s.nodes.len()
+        let n = n64.to_u8()
+        if n64 < 2u64 {
+            out.push(DagAct.AddRoot)
+        }
+        let mut_p = 0u64
+        while mut_p < n64 {
+            if n64 < 4u64 {
+                out.push(.AddChild { parent: mut_p.to_u8() })
+            }
+            let mut_q = mut_p + 1u64
+            while mut_q < n64 {
+                if n64 < 4u64 {
+                    out.push(.AddMerge { a: mut_p.to_u8(), b: mut_q.to_u8() })
+                }
+                mut_q += 1u64
+            }
+            mut_p += 1u64
+        }
+        if n64 > 0u64 {
+            let child = n - 1u8
+            let mut_parent = 0u8
+            while mut_parent < n {
+                out.push(.Rewire { child: child, parent: mut_parent })
+                mut_parent += 1u8
+            }
+            let mut_a = 0u8
+            while mut_a < n {
+                let mut_b = mut_a + 1u8
+                while mut_b < n {
+                    out.push(.RewireMerge { child: child, a: mut_a, b: mut_b })
+                    mut_b += 1u8
+                }
+                mut_a += 1u8
+            }
+        }
+    }
+
+    fn step(m: Self, state: DagState, a: DagAct) -> Option<DagState> {
+        dag_step(m, state, a)
+    }
+
+    fn check(m: Self, s: DagState, mut out: Vec<verify.FailureId>) {
+        dag_check(m, s, mut out)
+    }
+}
+
+test "cp2 model: DAG ancestry, first-parent, and LCA invariants are exhaustive" {
+    let model = verify.spec<DagModel, DagState, DagAct>(DagModel { bug: DagBug.None })
+    let space = model.explore(.{ name: "bline_checkpoint_dag", deadlock: false })
+    assert space.states_len() > 0u64 && space.is_exhausted()
+}
+
+test "cp2 model: DAG mutants are caught" {
+    let m_cycle = verify.spec<DagModel, DagState, DagAct>(DagModel { bug: DagBug.IgnoreValidation })
+    let r_cycle = m_cycle.try_explore(.{ name: "bline_checkpoint_dag_cycle_mutant", deadlock: false })
+    let m_lca = verify.spec<DagModel, DagState, DagAct>(DagModel { bug: DagBug.DropLca })
+    let r_lca = m_lca.try_explore(.{ name: "bline_checkpoint_dag_lca_mutant", deadlock: false })
+    let m_self = verify.spec<DagModel, DagState, DagAct>(DagModel { bug: DagBug.DropSelfAncestor })
+    let r_self = m_self.try_explore(.{ name: "bline_checkpoint_dag_self_mutant", deadlock: false })
+    let m_parent = verify.spec<DagModel, DagState, DagAct>(DagModel { bug: DagBug.BadFirstParent })
+    let r_parent = m_parent.try_explore(.{ name: "bline_checkpoint_dag_parent_mutant", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("ignore_validation", r_cycle.verdict, .{}),
+        verify.breaks("drop_lca", r_lca.verdict, .{}),
+        verify.breaks("drop_self_ancestor", r_self.verdict, .{}),
+        verify.breaks("bad_first_parent", r_parent.verdict, .{}),
+    ])
+}
