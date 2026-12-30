@@ -49,3 +49,35 @@ test "cp0 mcp probe: initialize instructions and tool annotations serialize" {
 test "cp0 skeleton is ready" {
     assert core_ready()
 }
+
+test "cp5 protocol: tools/call yields CallTool event and reply emits result frame" {
+    let schema = mcp.Schema.empty_object()
+    let tool = mcp.Tool.new("status", "Read-only status.", schema).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    })
+    let catalog = mcp.Catalog.new(tools: [tool])?
+    let config = mcp.Session.Config.new("bline", "0.1.0")
+    config.instructions = .Some("bline test playbook".clone())
+    let session = mcp.Session.new(config, catalog)?
+    let _ = session.feed(probe_init())
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.take_outbound()
+    let call_resp = session.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}")
+    if call_resp is .Some(.CallTool(call)) {
+        assert call.name == "status"
+        assert call.arguments_raw == "{}"
+        let out = mcp.Tool.Result.text("{\"clean\":true}")
+        let _ = session.reply_tool(call.id, move out)
+        let frames = session.take_outbound()
+        assert frames.len() == 1u64
+        let text = frames[0u64].bytes.to_str()?
+        assert text.contains("\"id\":3")
+        assert text.contains("clean")
+        assert text.contains("true")
+    } else {
+        assert false
+    }
+}
