@@ -1,0 +1,574 @@
+namespace bline.sync;
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum MergeBug {
+    None,
+    AutoCommitConflict,
+    LoseOurs,
+    LoseTheirs,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClosureBug {
+    None,
+    IncludeDelivered,
+    DropAncestor,
+    LoseHead,
+}
+
+@derive(Copy, Eq, Show)
+priv enum VerifyBug {
+    None,
+    SkipRecipient,
+    SkipSenderTrust,
+    SkipBundleSig,
+    SkipCheckpointSig,
+    SkipAuthorTrust,
+    SkipParentClosure,
+    AcceptCorruptObject,
+    InstallOnReject,
+}
+
+priv fn hx64(ch: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < 64u64 {
+        out.push(ch)
+        i += 1u64
+    }
+    return out
+}
+
+priv fn dag_id(which: u8) -> str {
+    if which == 0u8 {
+        return hx64("a")
+    }
+    if which == 1u8 {
+        return hx64("b")
+    }
+    return hx64("c")
+}
+
+priv fn closure_refs() -> Vec<bline.snapshot.CheckpointRef> {
+    let a = dag_id(0u8)
+    let b = dag_id(1u8)
+    let c = dag_id(2u8)
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    refs.push(bline.snapshot.CheckpointRef { id: a.clone(), parents: Vec.new<str>() })
+    let pb = Vec.new<str>()
+    pb.push(a.clone())
+    refs.push(bline.snapshot.CheckpointRef { id: b.clone(), parents: pb })
+    let pc = Vec.new<str>()
+    pc.push(b.clone())
+    refs.push(bline.snapshot.CheckpointRef { id: c.clone(), parents: pc })
+    return refs
+}
+
+// ---------------------------------------------------------------------------
+// Merge model: real merge_text over five representative scenarios
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct MergeModel {
+    bug: MergeBug,
+}
+
+// scenario: 0 identical, 1 ours-only, 2 theirs-only, 3 disjoint, 4 conflict.
+@derive(std.Eq, std.Hash)
+priv struct MergeState {
+    scenario: u8,
+    done: bool,
+    clean_flag: bool,
+    conflict_flag: bool,
+    marker_flag: bool,
+    key_a: bool,
+    key_b: bool,
+    key_c: bool,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum MergeAct {
+    Check { scenario: u8 },
+}
+
+priv fn merge_inputs(scenario: u8) -> (str, str, str) {
+    if scenario == 0u8 {
+        return ("a\nb\nc\n", "a\nb\nc\n", "a\nb\nc\n")
+    }
+    if scenario == 1u8 {
+        return ("a\nb\nc\n", "a\nB\nc\n", "a\nb\nc\n")
+    }
+    if scenario == 2u8 {
+        return ("a\nb\nc\n", "a\nb\nc\n", "a\nT\nc\n")
+    }
+    if scenario == 3u8 {
+        return ("a\nb\nc\nd\ne\n", "A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n")
+    }
+    return ("a\nb\nc\n", "a\nb-ours\nc\n", "a\nb-theirs\nc\n")
+}
+
+impl verify.Model<MergeState, MergeAct> for MergeModel {
+    fn init(_m: Self, mut out: Vec<MergeState>) {
+        out.push(MergeState {
+            scenario: 255u8,
+            done: false,
+            clean_flag: false,
+            conflict_flag: false,
+            marker_flag: false,
+            key_a: false,
+            key_b: false,
+            key_c: false,
+        })
+    }
+
+    fn actions(_m: Self, s: MergeState, mut out: Vec<MergeAct>) {
+        if s.done {
+            return
+        }
+        let i = 0u8
+        while i < 5u8 {
+            out.push(.Check { scenario: i })
+            i += 1u8
+        }
+    }
+
+    fn step(m: Self, state: MergeState, a: MergeAct) -> Option<MergeState> {
+        match a {
+            .Check { scenario } => {
+                let (base, ours, theirs) = merge_inputs(scenario)
+                let r = merge_text(base, ours, theirs, Limits.default()) ?? TextMergeResult {
+                    clean: false,
+                    merged: "",
+                    conflicts: 1u64,
+                }
+                let mut_clean = r.clean
+                let mut_merged = r.merged.clone()
+                if m.bug == MergeBug.AutoCommitConflict && scenario == 4u8 {
+                    mut_clean = true
+                }
+                if m.bug == MergeBug.LoseOurs && scenario == 4u8 {
+                    mut_merged = "a\nb-theirs\nc\n"
+                }
+                if m.bug == MergeBug.LoseTheirs && scenario == 4u8 {
+                    mut_merged = "a\nb-ours\nc\n"
+                }
+                let next = state.clone()
+                next.scenario = scenario
+                next.done = true
+                next.clean_flag = mut_clean
+                next.conflict_flag = r.conflicts > 0u64
+                next.marker_flag = mut_merged.contains("<<<<<<< ours") && mut_merged.contains(">>>>>>> theirs")
+                if scenario == 1u8 {
+                    next.key_a = mut_merged.contains("B")
+                    next.key_b = true
+                    next.key_c = true
+                } else if scenario == 2u8 {
+                    next.key_a = mut_merged.contains("T")
+                    next.key_b = true
+                    next.key_c = true
+                } else if scenario == 3u8 {
+                    next.key_a = mut_merged.contains("A")
+                    next.key_b = mut_merged.contains("E")
+                    next.key_c = true
+                } else if scenario == 4u8 {
+                    next.key_a = mut_merged.contains("b-ours")
+                    next.key_b = mut_merged.contains("b-theirs")
+                    next.key_c = true
+                } else {
+                    next.key_a = true
+                    next.key_b = true
+                    next.key_c = true
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MergeState, mut out: Vec<verify.FailureId>) {
+        if !s.done {
+            return
+        }
+        if s.scenario == 4u8 {
+            if s.clean_flag {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("conflict_never_auto_commits")))
+            }
+            if !s.conflict_flag || !s.marker_flag || !s.key_a || !s.key_b {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("conflict_preserves_both_sides")))
+            }
+        } else {
+            if !s.clean_flag || s.conflict_flag || s.marker_flag {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("clean_merge_has_no_markers")))
+            }
+            if !s.key_a || !s.key_b {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("clean_merge_preserves_changes")))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closure model: real select_closure over a three-node chain a <- b <- c
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ClosureModel {
+    bug: ClosureBug,
+}
+
+// mask bits: 1 = a delivered, 2 = b delivered, 4 = c delivered (head c).
+@derive(std.Eq, std.Hash)
+priv struct ClosureState {
+    mask: u8,
+    done: bool,
+    has_a: bool,
+    has_b: bool,
+    has_c: bool,
+    count: u8,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum ClosureAct {
+    Check { mask: u8 },
+}
+
+impl verify.Model<ClosureState, ClosureAct> for ClosureModel {
+    fn init(_m: Self, mut out: Vec<ClosureState>) {
+        out.push(ClosureState { mask: 255u8, done: false, has_a: false, has_b: false, has_c: false, count: 0u8 })
+    }
+
+    fn actions(_m: Self, s: ClosureState, mut out: Vec<ClosureAct>) {
+        if s.done {
+            return
+        }
+        let m = 0u8
+        while m < 8u8 {
+            out.push(.Check { mask: m })
+            m += 1u8
+        }
+    }
+
+    fn step(m: Self, state: ClosureState, a: ClosureAct) -> Option<ClosureState> {
+        match a {
+            .Check { mask } => {
+                let refs = closure_refs()
+                let head = dag_id(2u8)
+                let delivered = Vec.new<str>()
+                if mask & 1u8 != 0u8 {
+                    delivered.push(dag_id(0u8))
+                }
+                if mask & 2u8 != 0u8 {
+                    delivered.push(dag_id(1u8))
+                }
+                if mask & 4u8 != 0u8 {
+                    delivered.push(head.clone())
+                }
+                let sel = select_closure(refs, head.clone(), delivered) ?? ClosureRefs {
+                    checkpoint_ids: Vec.new<str>(),
+                    manifest_ids: Vec.new<str>(),
+                    blob_ids: Vec.new<str>(),
+                }
+                let mut_ids = sel.checkpoint_ids.clone()
+                if m.bug == ClosureBug.IncludeDelivered && mask != 0u8 {
+                    if mask & 1u8 != 0u8 && !mut_ids.contains(dag_id(0u8)) {
+                        mut_ids.push(dag_id(0u8))
+                    } else if mask & 2u8 != 0u8 && !mut_ids.contains(dag_id(1u8)) {
+                        mut_ids.push(dag_id(1u8))
+                    } else if mask & 4u8 != 0u8 && !mut_ids.contains(head.clone()) {
+                        mut_ids.push(head.clone())
+                    }
+                }
+                let mut_has_a = mut_ids.contains(dag_id(0u8))
+                let mut_has_b = mut_ids.contains(dag_id(1u8))
+                let mut_has_c = mut_ids.contains(head.clone())
+                if m.bug == ClosureBug.DropAncestor {
+                    mut_has_a = false
+                }
+                if m.bug == ClosureBug.LoseHead {
+                    mut_has_c = false
+                }
+                let mut_count = 0u8
+                if mut_has_a {
+                    mut_count += 1u8
+                }
+                if mut_has_b {
+                    mut_count += 1u8
+                }
+                if mut_has_c {
+                    mut_count += 1u8
+                }
+                let next = state.clone()
+                next.mask = mask
+                next.done = true
+                next.has_a = mut_has_a
+                next.has_b = mut_has_b
+                next.has_c = mut_has_c
+                next.count = mut_count
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ClosureState, mut out: Vec<verify.FailureId>) {
+        if !s.done {
+            return
+        }
+        let head_delivered = s.mask & 4u8 != 0u8
+        let b_delivered = s.mask & 2u8 != 0u8
+        let a_delivered = s.mask & 1u8 != 0u8
+        let exp_c = !head_delivered
+        let exp_b = !head_delivered && !b_delivered
+        let exp_a = !head_delivered && !b_delivered && !a_delivered
+        let mut_exp_count = 0u8
+        if exp_a {
+            mut_exp_count += 1u8
+        }
+        if exp_b {
+            mut_exp_count += 1u8
+        }
+        if exp_c {
+            mut_exp_count += 1u8
+        }
+        if s.has_a != exp_a || s.has_b != exp_b || s.has_c != exp_c || s.count != mut_exp_count {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("closure_skips_delivered_and_keeps_ancestors")))
+        }
+        if a_delivered && s.has_a {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("closure_excludes_delivered")))
+        }
+        if b_delivered && s.has_b {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("closure_excludes_delivered")))
+        }
+        if head_delivered && s.has_c {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("closure_excludes_delivered")))
+        }
+        if s.count != 0u8 && !s.has_c {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("closure_includes_head")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bundle verification policy model: fail-closed pipeline over abstract checks
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct VerifyModel {
+    bug: VerifyBug,
+}
+
+// verdict codes: 0 accepted, 1 WrongRecipient, 2 UntrustedSender,
+// 3 InvalidSignature, 4 UntrustedAuthor, 5 RevokedAuthor, 6 MissingObject,
+// 7 CorruptObject.
+@derive(std.Eq, std.Hash)
+priv struct VerifyState {
+    scenario: u8,
+    done: bool,
+    verdict: u8,
+    installed: bool,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum VerifyAct {
+    Check { scenario: u8 },
+}
+
+priv fn expected_verdict(scenario: u8) -> u8 {
+    if scenario == 1u8 {
+        return 1u8
+    }
+    if scenario == 2u8 || scenario == 3u8 {
+        return 2u8
+    }
+    if scenario == 4u8 || scenario == 5u8 {
+        return 3u8
+    }
+    if scenario == 6u8 {
+        return 4u8
+    }
+    if scenario == 7u8 {
+        return 5u8
+    }
+    if scenario == 8u8 || scenario == 10u8 {
+        return 6u8
+    }
+    if scenario == 9u8 {
+        return 7u8
+    }
+    return 0u8
+}
+
+// scenario: 0 valid, 1 wrong recipient, 2 untrusted sender, 3 revoked sender,
+// 4 bad bundle signature, 5 bad checkpoint signature, 6 untrusted author,
+// 7 revoked author, 8 missing parent, 9 corrupt object, 10 missing blob.
+priv fn policy_verdict(scenario: u8, bug: VerifyBug) -> u8 {
+    if scenario == 1u8 && bug != VerifyBug.SkipRecipient {
+        return 1u8
+    }
+    if scenario == 2u8 && bug != VerifyBug.SkipSenderTrust {
+        return 2u8
+    }
+    if scenario == 3u8 && bug != VerifyBug.SkipSenderTrust {
+        return 2u8
+    }
+    if scenario == 4u8 && bug != VerifyBug.SkipBundleSig {
+        return 3u8
+    }
+    if scenario == 5u8 && bug != VerifyBug.SkipCheckpointSig {
+        return 3u8
+    }
+    if scenario == 6u8 && bug != VerifyBug.SkipAuthorTrust {
+        return 4u8
+    }
+    if scenario == 7u8 && bug != VerifyBug.SkipAuthorTrust {
+        return 5u8
+    }
+    if scenario == 8u8 && bug != VerifyBug.SkipParentClosure {
+        return 6u8
+    }
+    if scenario == 9u8 && bug != VerifyBug.AcceptCorruptObject {
+        return 7u8
+    }
+    if scenario == 10u8 && bug != VerifyBug.AcceptCorruptObject {
+        return 6u8
+    }
+    return 0u8
+}
+
+impl verify.Model<VerifyState, VerifyAct> for VerifyModel {
+    fn init(_m: Self, mut out: Vec<VerifyState>) {
+        out.push(VerifyState { scenario: 255u8, done: false, verdict: 0u8, installed: false })
+    }
+
+    fn actions(_m: Self, s: VerifyState, mut out: Vec<VerifyAct>) {
+        if s.done {
+            return
+        }
+        let i = 0u8
+        while i < 11u8 {
+            out.push(.Check { scenario: i })
+            i += 1u8
+        }
+    }
+
+    fn step(m: Self, state: VerifyState, a: VerifyAct) -> Option<VerifyState> {
+        match a {
+            .Check { scenario } => {
+                let verdict = policy_verdict(scenario, m.bug)
+                let mut_installed = verdict == 0u8
+                if m.bug == VerifyBug.InstallOnReject && verdict != 0u8 {
+                    mut_installed = true
+                }
+                let next = state.clone()
+                next.scenario = scenario
+                next.done = true
+                next.verdict = verdict
+                next.installed = mut_installed
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: VerifyState, mut out: Vec<verify.FailureId>) {
+        if !s.done {
+            return
+        }
+        let expected = expected_verdict(s.scenario)
+        if s.verdict != expected {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("verification_fail_closed")))
+        }
+        if s.verdict == 0u8 {
+            if !s.installed {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("accepted_bundle_installs")))
+            }
+        } else {
+            if s.installed {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("rejected_bundle_installs_nothing")))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proofs and mutants
+// ---------------------------------------------------------------------------
+
+test "cp3 model: merge conflict and clean-merge invariants are exhaustive" {
+    let model = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { bug: MergeBug.None })
+    let space = model.explore(.{ name: "bline_merge_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "cp3 model: merge mutants auto-commit conflicts or lose a side are caught" {
+    let m1 = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { bug: MergeBug.AutoCommitConflict })
+    let r1 = m1.try_explore(.{ name: "bline_merge_mut_autocommit", deadlock: false })
+    let m2 = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { bug: MergeBug.LoseOurs })
+    let r2 = m2.try_explore(.{ name: "bline_merge_mut_lose_ours", deadlock: false })
+    let m3 = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { bug: MergeBug.LoseTheirs })
+    let r3 = m3.try_explore(.{ name: "bline_merge_mut_lose_theirs", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("auto_commit_conflict", r1.verdict, .{}),
+        verify.breaks("lose_ours", r2.verdict, .{}),
+        verify.breaks("lose_theirs", r3.verdict, .{}),
+    ])
+}
+
+test "cp3 model: closure selection invariants are exhaustive" {
+    let model = verify.spec<ClosureModel, ClosureState, ClosureAct>(ClosureModel { bug: ClosureBug.None })
+    let space = model.explore(.{ name: "bline_closure_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "cp3 model: closure mutants including delivered, dropping ancestors or head are caught" {
+    let m1 = verify.spec<ClosureModel, ClosureState, ClosureAct>(ClosureModel { bug: ClosureBug.IncludeDelivered })
+    let r1 = m1.try_explore(.{ name: "bline_closure_mut_delivered", deadlock: false })
+    let m2 = verify.spec<ClosureModel, ClosureState, ClosureAct>(ClosureModel { bug: ClosureBug.DropAncestor })
+    let r2 = m2.try_explore(.{ name: "bline_closure_mut_ancestor", deadlock: false })
+    let m3 = verify.spec<ClosureModel, ClosureState, ClosureAct>(ClosureModel { bug: ClosureBug.LoseHead })
+    let r3 = m3.try_explore(.{ name: "bline_closure_mut_head", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("include_delivered_node", r1.verdict, .{}),
+        verify.breaks("drop_ancestor_node", r2.verdict, .{}),
+        verify.breaks("drop_head_node", r3.verdict, .{}),
+    ])
+}
+
+test "cp3 model: bundle verification fail-closed policy is exhaustive" {
+    let model = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.None })
+    let space = model.explore(.{ name: "bline_bundle_verify_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "cp3 model: verification mutants skipping recipient, trust, signatures, closure, objects or installs are caught" {
+    let m1 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.SkipRecipient })
+    let r1 = m1.try_explore(.{ name: "bline_verify_mut_recipient", deadlock: false })
+    let m2 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.SkipSenderTrust })
+    let r2 = m2.try_explore(.{ name: "bline_verify_mut_sender", deadlock: false })
+    let m3 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.SkipBundleSig })
+    let r3 = m3.try_explore(.{ name: "bline_verify_mut_bundle_sig", deadlock: false })
+    let m4 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.SkipCheckpointSig })
+    let r4 = m4.try_explore(.{ name: "bline_verify_mut_cp_sig", deadlock: false })
+    let m5 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.SkipAuthorTrust })
+    let r5 = m5.try_explore(.{ name: "bline_verify_mut_author", deadlock: false })
+    let m6 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.SkipParentClosure })
+    let r6 = m6.try_explore(.{ name: "bline_verify_mut_parent", deadlock: false })
+    let m7 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.AcceptCorruptObject })
+    let r7 = m7.try_explore(.{ name: "bline_verify_mut_object", deadlock: false })
+    let m8 = verify.spec<VerifyModel, VerifyState, VerifyAct>(VerifyModel { bug: VerifyBug.InstallOnReject })
+    let r8 = m8.try_explore(.{ name: "bline_verify_mut_install", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("skip_recipient_check", r1.verdict, .{}),
+        verify.breaks("skip_sender_trust_check", r2.verdict, .{}),
+        verify.breaks("skip_bundle_signature_check", r3.verdict, .{}),
+        verify.breaks("skip_checkpoint_signature_check", r4.verdict, .{}),
+        verify.breaks("skip_author_trust_check", r5.verdict, .{}),
+        verify.breaks("skip_parent_closure_check", r6.verdict, .{}),
+        verify.breaks("accept_corrupt_or_missing_object", r7.verdict, .{}),
+        verify.breaks("install_rejected_bundle", r8.verdict, .{}),
+    ])
+}

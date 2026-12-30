@@ -1,0 +1,902 @@
+namespace bline.sync;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn pat32(offset: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = offset + i.to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn pat12(offset: u8) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let i = 0u64
+    while i < 12u64 {
+        out[i] = offset + i.to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn rec_a() -> bline.identity.IdentityRecord {
+    return bline.identity.identity_from_seeds(pat32(1u8), pat32(33u8))
+}
+
+priv fn rec_b() -> bline.identity.IdentityRecord {
+    return bline.identity.identity_from_seeds(pat32(2u8), pat32(34u8))
+}
+
+priv fn rec_c() -> bline.identity.IdentityRecord {
+    return bline.identity.identity_from_seeds(pat32(3u8), pat32(35u8))
+}
+
+priv fn rec_d() -> bline.identity.IdentityRecord {
+    return bline.identity.identity_from_seeds(pat32(4u8), pat32(36u8))
+}
+
+priv fn h64(ch: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < 64u64 {
+        out.push(ch)
+        i += 1u64
+    }
+    return out
+}
+
+priv fn zeros128() -> str {
+    let out = ""
+    let i = 0u64
+    while i < 128u64 {
+        out.push("0")
+        i += 1u64
+    }
+    return out
+}
+
+priv fn flip_byte(data: Vec<u8>, idx: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    for b in data {
+        out.push(b)
+    }
+    out[idx] = out[idx] ^ 1u8
+    return out
+}
+
+priv fn flip_hex_char(s: str, idx: u64) -> str {
+    let old = s.byte(idx)
+    let rep = if old == 48u8 { "1" } else { "0" }
+    let out = ""
+    out.push(s[0u64..idx])
+    out.push(rep)
+    out.push(s[idx + 1u64..s.len()])
+    return out
+}
+
+priv fn trust_with(records: Vec<bline.identity.IdentityRecord>) -> bline.identity.TrustStore {
+    let store = bline.identity.TrustStore.empty()
+    let i = 0u64
+    while i < records.len() {
+        let rec = records[i]
+        let label = "peer-"
+        label.push_u64(i)
+        let anchor = bline.identity.TrustAnchor {
+            key_id: rec.public.key_id.clone(),
+            signing_key: rec.public.signing_key.clone(),
+            encryption_key: rec.public.encryption_key.clone(),
+            label: label,
+            status: bline.identity.TrustStatus.Trusted,
+            added_at_ms: 100u64,
+            revoked_at_ms: .None,
+        }
+        store = bline.identity.trust_add(store, anchor) ?? bline.identity.TrustStore.empty()
+        i += 1u64
+    }
+    return store
+}
+
+priv fn trust_with_revoked(trusted: Vec<bline.identity.IdentityRecord>, revoked: bline.identity.IdentityRecord) -> bline.identity.TrustStore {
+    let store = trust_with(trusted)
+    let rec = revoked
+    let anchor = bline.identity.TrustAnchor {
+        key_id: rec.public.key_id.clone(),
+        signing_key: rec.public.signing_key.clone(),
+        encryption_key: rec.public.encryption_key.clone(),
+        label: "revoked-peer",
+        status: bline.identity.TrustStatus.Trusted,
+        added_at_ms: 100u64,
+        revoked_at_ms: .None,
+    }
+    store = bline.identity.trust_add(store, anchor) ?? bline.identity.TrustStore.empty()
+    store = bline.identity.trust_revoke(store, rec.public.key_id.clone(), 200u64) ?? bline.identity.TrustStore.empty()
+    return store
+}
+
+priv struct CpFixture {
+    sc: bline.snapshot.SignedCheckpoint,
+    id: str,
+    manifest: bline.snapshot.Manifest,
+    manifest_json: str,
+    blob: Vec<u8>,
+    blob_id: str,
+}
+
+priv fn make_fixture(
+    record: bline.identity.IdentityRecord,
+    parents: Vec<str>,
+    body: str,
+    message: str,
+    kind: bline.snapshot.CheckpointKind,
+) -> CpFixture {
+    let bytes = std.bytes.of_str(body)
+    let bid = bline.snapshot.blob_id(bytes.view_of())
+    let entry = bline.snapshot.ManifestEntry {
+        path: "a.txt",
+        blob: bid.clone(),
+        size: bytes.len(),
+        executable: false,
+    }
+    let manifest = bline.snapshot.make_manifest([entry])
+    let mjson = bline.snapshot.encode_manifest(manifest.clone()) ?? ""
+    let mid = bline.snapshot.manifest_id(manifest.clone()) ?? ""
+    let payload = bline.snapshot.CheckpointPayload {
+        actor: "agent:test",
+        author: bline.snapshot.CheckpointAuthor {
+            key_id: record.public.key_id.clone(),
+            signing_key: record.public.signing_key.clone(),
+        },
+        created_at_ms: 1700000000000u64,
+        kind: kind,
+        manifest: mid,
+        message: message.clone(),
+        parents: parents.clone(),
+        version: 1u64,
+    }
+    let sc = bline.identity.sign_checkpoint(record, payload.clone()) ?? bline.snapshot.SignedCheckpoint {
+        payload: payload.clone(),
+        signature: zeros128(),
+    }
+    let id = bline.snapshot.checkpoint_id(payload.clone()) ?? ""
+    return CpFixture {
+        sc: sc,
+        id: id,
+        manifest: manifest,
+        manifest_json: mjson,
+        blob: bytes,
+        blob_id: bid,
+    }
+}
+
+priv fn fixture_objects(fixtures: Vec<CpFixture>) -> Vec<ObjectBlob> {
+    let out = Vec.new<ObjectBlob>()
+    for f in fixtures {
+        out.push(ObjectBlob { kind: OBJECT_KIND_MANIFEST, bytes: std.bytes.of_str(f.manifest_json.clone()) })
+        out.push(ObjectBlob { kind: OBJECT_KIND_BLOB, bytes: f.blob.clone() })
+    }
+    return out
+}
+
+priv fn content_for(
+    sender: bline.identity.IdentityRecord,
+    head: str,
+    checkpoints: Vec<bline.snapshot.SignedCheckpoint>,
+    objects: Vec<ObjectBlob>,
+) -> BundleContent {
+    return BundleContent {
+        version: BUNDLE_VERSION,
+        sender: sender.public.clone(),
+        head: head.clone(),
+        checkpoints: checkpoints.clone(),
+        objects: objects.clone(),
+    }
+}
+
+priv fn empty_local(key_id: str) -> LocalView {
+    return LocalView {
+        local_key_id: key_id.clone(),
+        local_checkpoint_refs: Vec.new<bline.snapshot.CheckpointRef>(),
+        local_manifests: Vec.new<bline.snapshot.Manifest>(),
+        local_object_ids: Vec.new<str>(),
+    }
+}
+
+priv fn seal_content(
+    recipient: bline.identity.IdentityRecord,
+    sender: bline.identity.IdentityRecord,
+    content: BundleContent,
+) -> Vec<u8> {
+    return seal_bundle(
+        recipient.public,
+        sender,
+        content,
+        pat32(81u8),
+        pat32(91u8),
+        pat12(5u8),
+        pat12(6u8),
+        Limits.default(),
+    ) ?? Vec.new<u8>()
+}
+
+priv fn open_err(bytes: [u8], recipient: bline.identity.IdentityRecord) -> Error {
+    let got = try {
+        let _opened = open_bundle(bytes, recipient, Limits.default())?
+        Error.WrapFailed
+    } catch {
+        Error.BadEnvelope => Error.BadEnvelope,
+        Error.WrongRecipient => Error.WrongRecipient,
+        Error.DecryptFailed => Error.DecryptFailed,
+        Error.LimitExceeded => Error.LimitExceeded,
+        Error.InvalidSignature => Error.InvalidSignature,
+        Error.UntrustedSender => Error.UntrustedSender,
+        Error.UntrustedAuthor => Error.UntrustedAuthor,
+        Error.RevokedAuthor => Error.RevokedAuthor,
+        Error.MissingObject => Error.MissingObject,
+        Error.CorruptObject => Error.CorruptObject,
+        Error.AmbiguousPeerTip => Error.AmbiguousPeerTip,
+        Error.AmbiguousMergeBase => Error.AmbiguousMergeBase,
+        Error.WrapFailed => Error.WrapFailed,
+        Error.InvalidInput => Error.InvalidInput,
+        Error.TextTooComplex => Error.TextTooComplex,
+    }
+    return got
+}
+
+priv fn verify_err(
+    opened: OpenedBundle,
+    local: LocalView,
+    trust: bline.identity.TrustStore,
+    limits: Limits,
+) -> Error {
+    let got = try {
+        let _v = verify_opened_bundle(opened, local, trust, limits)?
+        Error.WrapFailed
+    } catch {
+        Error.BadEnvelope => Error.BadEnvelope,
+        Error.WrongRecipient => Error.WrongRecipient,
+        Error.DecryptFailed => Error.DecryptFailed,
+        Error.LimitExceeded => Error.LimitExceeded,
+        Error.InvalidSignature => Error.InvalidSignature,
+        Error.UntrustedSender => Error.UntrustedSender,
+        Error.UntrustedAuthor => Error.UntrustedAuthor,
+        Error.RevokedAuthor => Error.RevokedAuthor,
+        Error.MissingObject => Error.MissingObject,
+        Error.CorruptObject => Error.CorruptObject,
+        Error.AmbiguousPeerTip => Error.AmbiguousPeerTip,
+        Error.AmbiguousMergeBase => Error.AmbiguousMergeBase,
+        Error.WrapFailed => Error.WrapFailed,
+        Error.InvalidInput => Error.InvalidInput,
+        Error.TextTooComplex => Error.TextTooComplex,
+    }
+    return got
+}
+
+priv fn decode_err(bytes: [u8], limits: Limits) -> Error {
+    let got = try {
+        let _inner = decode_inner(bytes, limits)?
+        Error.WrapFailed
+    } catch {
+        Error.BadEnvelope => Error.BadEnvelope,
+        Error.WrongRecipient => Error.WrongRecipient,
+        Error.DecryptFailed => Error.DecryptFailed,
+        Error.LimitExceeded => Error.LimitExceeded,
+        Error.InvalidSignature => Error.InvalidSignature,
+        Error.UntrustedSender => Error.UntrustedSender,
+        Error.UntrustedAuthor => Error.UntrustedAuthor,
+        Error.RevokedAuthor => Error.RevokedAuthor,
+        Error.MissingObject => Error.MissingObject,
+        Error.CorruptObject => Error.CorruptObject,
+        Error.AmbiguousPeerTip => Error.AmbiguousPeerTip,
+        Error.AmbiguousMergeBase => Error.AmbiguousMergeBase,
+        Error.WrapFailed => Error.WrapFailed,
+        Error.InvalidInput => Error.InvalidInput,
+        Error.TextTooComplex => Error.TextTooComplex,
+    }
+    return got
+}
+
+priv fn merge_err(base: str, ours: str, theirs: str, limits: Limits) -> Error {
+    let got = try {
+        let _r = merge_text(base, ours, theirs, limits)?
+        Error.WrapFailed
+    } catch {
+        Error.BadEnvelope => Error.BadEnvelope,
+        Error.WrongRecipient => Error.WrongRecipient,
+        Error.DecryptFailed => Error.DecryptFailed,
+        Error.LimitExceeded => Error.LimitExceeded,
+        Error.InvalidSignature => Error.InvalidSignature,
+        Error.UntrustedSender => Error.UntrustedSender,
+        Error.UntrustedAuthor => Error.UntrustedAuthor,
+        Error.RevokedAuthor => Error.RevokedAuthor,
+        Error.MissingObject => Error.MissingObject,
+        Error.CorruptObject => Error.CorruptObject,
+        Error.AmbiguousPeerTip => Error.AmbiguousPeerTip,
+        Error.AmbiguousMergeBase => Error.AmbiguousMergeBase,
+        Error.WrapFailed => Error.WrapFailed,
+        Error.InvalidInput => Error.InvalidInput,
+        Error.TextTooComplex => Error.TextTooComplex,
+    }
+    return got
+}
+
+priv fn sign_err(rec: bline.identity.IdentityRecord, content: BundleContent, limits: Limits) -> Error {
+    let got = try {
+        let _inner = sign_inner(rec, content, limits)?
+        Error.WrapFailed
+    } catch {
+        Error.BadEnvelope => Error.BadEnvelope,
+        Error.WrongRecipient => Error.WrongRecipient,
+        Error.DecryptFailed => Error.DecryptFailed,
+        Error.LimitExceeded => Error.LimitExceeded,
+        Error.InvalidSignature => Error.InvalidSignature,
+        Error.UntrustedSender => Error.UntrustedSender,
+        Error.UntrustedAuthor => Error.UntrustedAuthor,
+        Error.RevokedAuthor => Error.RevokedAuthor,
+        Error.MissingObject => Error.MissingObject,
+        Error.CorruptObject => Error.CorruptObject,
+        Error.AmbiguousPeerTip => Error.AmbiguousPeerTip,
+        Error.AmbiguousMergeBase => Error.AmbiguousMergeBase,
+        Error.WrapFailed => Error.WrapFailed,
+        Error.InvalidInput => Error.InvalidInput,
+        Error.TextTooComplex => Error.TextTooComplex,
+    }
+    return got
+}
+
+priv fn contains_bytes(haystack: [u8], needle: str) -> bool {
+    let nl = needle.len()
+    if nl == 0u64 || haystack.len() < nl {
+        return false
+    }
+    let i = 0u64
+    while i + nl <= haystack.len() {
+        let ok = true
+        let j = 0u64
+        while j < nl && ok {
+            if haystack[i + j] != needle.byte(j) {
+                break
+            }
+            j += 1u64
+        }
+        if j == nl {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Inner bundle canonical encoding and signatures
+// ---------------------------------------------------------------------------
+
+test "cp3 inner: canonical round-trip, exclusions, and signature tamper rejection" {
+    let a = rec_a()
+    let root = make_fixture(a, Vec.new<str>(), "hello bline\n", "root", bline.snapshot.CheckpointKind.Initial)
+    assert root.id.len() == 64u64
+    let content = content_for(a, root.id.clone(), [root.sc.clone()], fixture_objects([root.clone()]))
+    let inner = sign_inner(a, content.clone(), Limits.default())?
+    assert inner.signature.len() == 128u64
+    assert verify_inner_signature(inner.clone(), Limits.default())
+    let bytes = encode_inner(inner.clone(), Limits.default())?
+    let decoded = decode_inner(bytes.clone(), Limits.default())?
+    assert decoded.signature == inner.signature
+    assert decoded.content.head == root.id
+    assert decoded.content.checkpoints.len() == 1u64
+    assert decoded.content.objects.len() == 2u64
+    assert verify_inner_signature(decoded.clone(), Limits.default())
+
+    // Only allowed inner material: no vault, key, trust, config, remote, or merge keys.
+    assert !contains_bytes(bytes.clone(), "vault")
+    assert !contains_bytes(bytes.clone(), "signing_seed")
+    assert !contains_bytes(bytes.clone(), "encryption_secret")
+    assert !contains_bytes(bytes.clone(), "trust.json")
+    assert !contains_bytes(bytes.clone(), "remotes.json")
+    assert !contains_bytes(bytes.clone(), "merge.json")
+    assert !contains_bytes(bytes.clone(), "config.json")
+
+    // Signature and content tampering fails verification.
+    let mut_bad_sig = inner.clone()
+    mut_bad_sig.signature = zeros128()
+    assert !verify_inner_signature(mut_bad_sig, Limits.default())
+    let mut_bad_head = inner.clone()
+    mut_bad_head.content.head = h64("f")
+    assert !verify_inner_signature(mut_bad_head, Limits.default())
+    assert decode_err(bytes[0u64..bytes.len() - 1u64], Limits.default()) == Error.BadEnvelope
+    let trailing = Vec.with_capacity<u8>(bytes.len() + 1u64)
+    for b in bytes.clone() {
+        trailing.push(b)
+    }
+    trailing.push(0u8)
+    assert decode_err(trailing, Limits.default()) == Error.BadEnvelope
+    assert decode_err(bytes[0u64..8u64], Limits.default()) == Error.BadEnvelope
+
+    // Signing identity must equal content sender.
+    let err = sign_err(rec_b(), content, Limits.default())
+    assert err == Error.InvalidInput
+
+    // Limits: entry bound enforced before encoding.
+    let mut_small = Limits.default()
+    mut_small.max_bundle_entries = 1u64
+    let small_ok = sign_err(a, content_for(a, root.id.clone(), [root.sc.clone()], fixture_objects([root.clone()])), mut_small)
+    assert small_ok == Error.LimitExceeded
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes, encryption, recipient binding
+// ---------------------------------------------------------------------------
+
+test "cp3 envelope: recipient decrypts valid bundle and hub sees no plaintext" {
+    let a = rec_a()
+    let d = rec_d()
+    let root = make_fixture(a, Vec.new<str>(), "secret path a.txt content", "private message", bline.snapshot.CheckpointKind.Initial)
+    let content = content_for(a, root.id.clone(), [root.sc.clone()], fixture_objects([root.clone()]))
+    let sealed = seal_content(d, a, content.clone())
+    assert sealed.len() > 100u64
+    assert bundle_id_from_bytes(sealed.clone()).len() == 64u64
+
+    // Hub-visible bytes carry no plaintext file name, message, or sender key id.
+    assert !contains_bytes(sealed.clone(), "a.txt")
+    assert !contains_bytes(sealed.clone(), "private message")
+    assert !contains_bytes(sealed.clone(), a.public.key_id.clone())
+    let decoded_env = decode_envelope(sealed.clone(), Limits.default())?
+    assert decoded_env.recipient_key_id == d.public.key_id
+
+    let opened = open_bundle(sealed.clone(), d, Limits.default())?
+    assert opened.bundle_id == bundle_id_from_bytes(sealed.clone())
+    assert opened.inner.content.head == root.id
+    assert opened.envelope.recipient_key_id == d.public.key_id
+
+    // Wrong recipient is rejected before decryption.
+    assert open_err(sealed.clone(), rec_c()) == Error.WrongRecipient
+
+    // Valid bundle verifies fail-closed with trusted sender and empty local state.
+    let local = empty_local(d.public.key_id.clone())
+    let trust = trust_with([a])
+    let verified = verify_opened_bundle(opened.clone(), local, trust, Limits.default())?
+    assert verified.bundle_id == opened.bundle_id
+    assert verified.head == root.id
+    assert verified.checkpoint_ids.len() == 1u64
+    assert verified.objects.len() == 2u64
+
+    // Envelope tampering fails decryption.
+    let env = decode_envelope(sealed.clone(), Limits.default())?
+    let mut_bad_ep = env.clone()
+    mut_bad_ep.ephemeral_public_key = flip_hex_char(env.ephemeral_public_key.clone(), 3u64)
+    let bytes_bad_ep = encode_envelope(mut_bad_ep)?
+    assert open_err(bytes_bad_ep, d.clone()) == Error.DecryptFailed
+    let mut_bad_wrap = env.clone()
+    mut_bad_wrap.wrapped_key = flip_byte(env.wrapped_key.clone(), 5u64)
+    assert open_err(encode_envelope(mut_bad_wrap)?, d.clone()) == Error.DecryptFailed
+    let mut_bad_wrap_nonce = env.clone()
+    mut_bad_wrap_nonce.wrap_nonce = flip_hex_char(env.wrap_nonce.clone(), 1u64)
+    assert open_err(encode_envelope(mut_bad_wrap_nonce)?, d.clone()) == Error.DecryptFailed
+    let mut_bad_nonce = env.clone()
+    mut_bad_nonce.payload_nonce = flip_hex_char(env.payload_nonce.clone(), 2u64)
+    assert open_err(encode_envelope(mut_bad_nonce)?, d.clone()) == Error.DecryptFailed
+    let mut_bad_ct = env.clone()
+    mut_bad_ct.ciphertext = flip_byte(env.ciphertext.clone(), 7u64)
+    assert open_err(encode_envelope(mut_bad_ct)?, d.clone()) == Error.DecryptFailed
+
+    // Structural envelope damage: too short and trailing bytes.
+    assert open_err(sealed[0u64..20u64], d.clone()) == Error.BadEnvelope
+    let trailing = Vec.with_capacity<u8>(sealed.len() + 1u64)
+    for b in sealed {
+        trailing.push(b)
+    }
+    trailing.push(0u8)
+    assert open_err(trailing, d) == Error.BadEnvelope
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed verification matrix
+// ---------------------------------------------------------------------------
+
+test "cp3 verify: sender trust, bundle signature, and checkpoint signature fail closed" {
+    let a = rec_a()
+    let b = rec_b()
+    let d = rec_d()
+    let root = make_fixture(a, Vec.new<str>(), "hello\n", "root", bline.snapshot.CheckpointKind.Initial)
+    let content = content_for(a, root.id.clone(), [root.sc.clone()], fixture_objects([root.clone()]))
+    let sealed = seal_content(d, a, content)
+    let opened = open_bundle(sealed, d, Limits.default())?
+    let local = empty_local(d.public.key_id.clone())
+
+    // Untrusted sender when not in trust and not local.
+    assert verify_err(opened.clone(), local.clone(), bline.identity.TrustStore.empty(), Limits.default()) == Error.UntrustedSender
+    // Revoked sender is denied.
+    let revoked_sender = trust_with_revoked(Vec.new<bline.identity.IdentityRecord>(), a)
+    assert verify_err(opened.clone(), local.clone(), revoked_sender, Limits.default()) == Error.UntrustedSender
+    // Local sender is implicitly allowed without trust.
+    let local_as_sender = empty_local(a.public.key_id.clone())
+    let local_verified = verify_opened_bundle(opened.clone(), local_as_sender, bline.identity.TrustStore.empty(), Limits.default())?
+    assert local_verified.head == root.id
+
+    let trust = trust_with([a.clone()])
+    // Bundle signature tamper.
+    let mut_bad_bundle = opened.clone()
+    mut_bad_bundle.inner.signature = zeros128()
+    assert verify_err(mut_bad_bundle, local.clone(), trust.clone(), Limits.default()) == Error.InvalidSignature
+    // Checkpoint signature tamper.
+    let mut_bad_cp = opened.clone()
+    mut_bad_cp.inner.content.checkpoints[0u64].signature = zeros128()
+    assert verify_err(mut_bad_cp, local.clone(), trust.clone(), Limits.default()) == Error.InvalidSignature
+    // Duplicate checkpoint id.
+    let dup_cps = Vec.new<bline.snapshot.SignedCheckpoint>()
+    dup_cps.push(root.sc.clone())
+    dup_cps.push(root.sc.clone())
+    let dup_content = content_for(a.clone(), root.id.clone(), dup_cps, fixture_objects([root.clone()]))
+    let opened_dup = open_bundle(seal_content(d.clone(), a.clone(), dup_content), d.clone(), Limits.default())?
+    assert verify_err(opened_dup, local.clone(), trust.clone(), Limits.default()) == Error.BadEnvelope
+
+    // Untrusted checkpoint author (sender a trusted, checkpoint signed by b).
+    let root_b = make_fixture(b, Vec.new<str>(), "b\n", "b-root", bline.snapshot.CheckpointKind.Initial)
+    let content_b = content_for(a, root_b.id.clone(), [root_b.sc.clone()], fixture_objects([root_b.clone()]))
+    let opened_b = open_bundle(seal_content(d, a.clone(), content_b), d, Limits.default())?
+    assert verify_err(opened_b.clone(), local.clone(), trust.clone(), Limits.default()) == Error.UntrustedAuthor
+    // Revoked checkpoint author.
+    let revoked_b = trust_with_revoked([a], b)
+    assert verify_err(opened_b, local.clone(), revoked_b, Limits.default()) == Error.RevokedAuthor
+}
+
+test "cp3 verify: parent closure, object/manifest integrity, and limits fail closed" {
+    let a = rec_a()
+    let b = rec_b()
+    let d = rec_d()
+    let root = make_fixture(a, Vec.new<str>(), "version one\n", "root", bline.snapshot.CheckpointKind.Initial)
+    let child = make_fixture(b, [root.id.clone()], "version two\n", "child", bline.snapshot.CheckpointKind.Manual)
+    let local = empty_local(d.public.key_id.clone())
+    let trust = trust_with([a.clone(), b.clone()])
+
+    // Full chain verifies when both authors are trusted.
+    let full_content = content_for(a, child.id.clone(), [root.sc.clone(), child.sc.clone()], fixture_objects([root.clone(), child.clone()]))
+    let opened_full = open_bundle(seal_content(d, a.clone(), full_content), d, Limits.default())?
+    let verified = verify_opened_bundle(opened_full.clone(), local.clone(), trust.clone(), Limits.default())?
+    assert verified.head == child.id
+    assert verified.checkpoint_ids.len() == 2u64
+
+    // Child-only bundle lacks its parent checkpoint.
+    let child_only = content_for(b, child.id.clone(), [child.sc.clone()], fixture_objects([child.clone()]))
+    let opened_child = open_bundle(seal_content(d, b.clone(), child_only), d, Limits.default())?
+    assert verify_err(opened_child.clone(), local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
+    // Parent present in local checkpoint refs satisfies closure.
+    let mut_local = local.clone()
+    mut_local.local_checkpoint_refs.push(bline.snapshot.CheckpointRef { id: root.id.clone(), parents: Vec.new<str>() })
+    let local_verified_child = verify_opened_bundle(opened_child, mut_local, trust.clone(), Limits.default())?
+    assert local_verified_child.head == child.id
+
+    // Head not among bundle checkpoints.
+    let bad_head = content_for(a, h64("e"), [root.sc.clone()], fixture_objects([root.clone()]))
+    let opened_head = open_bundle(seal_content(d, a.clone(), bad_head), d, Limits.default())?
+    assert verify_err(opened_head, local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
+
+    // Missing manifest object.
+    let no_manifest = content_for(a, root.id.clone(), [root.sc.clone()], [ObjectBlob { kind: OBJECT_KIND_BLOB, bytes: root.blob.clone() }])
+    let opened_no_manifest = open_bundle(seal_content(d, a.clone(), no_manifest), d, Limits.default())?
+    assert verify_err(opened_no_manifest, local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
+
+    // Missing blob object.
+    let no_blob = content_for(a, root.id.clone(), [root.sc.clone()], [ObjectBlob { kind: OBJECT_KIND_MANIFEST, bytes: std.bytes.of_str(root.manifest_json.clone()) }])
+    let opened_no_blob = open_bundle(seal_content(d, a.clone(), no_blob), d, Limits.default())?
+    assert verify_err(opened_no_blob, local.clone(), trust.clone(), Limits.default()) == Error.MissingObject
+
+    // Corrupt manifest: checkpoint references the hash of bytes that are not canonical JSON.
+    let garbage = std.bytes.of_str("not a canonical manifest")
+    let garbage_id = bline.snapshot.blob_id(garbage.view_of())
+    let payload = bline.snapshot.CheckpointPayload {
+        actor: "agent:test",
+        author: bline.snapshot.CheckpointAuthor { key_id: a.public.key_id.clone(), signing_key: a.public.signing_key.clone() },
+        created_at_ms: 1700000000000u64,
+        kind: bline.snapshot.CheckpointKind.Initial,
+        manifest: garbage_id.clone(),
+        message: "bad",
+        parents: Vec.new<str>(),
+        version: 1u64,
+    }
+    let bad_sc = bline.identity.sign_checkpoint(a.clone(), payload.clone()) ?? root.sc.clone()
+    let bad_id = bline.snapshot.checkpoint_id(payload) ?? ""
+    let corrupt_content = content_for(
+        a.clone(),
+        bad_id,
+        [bad_sc],
+        [ObjectBlob { kind: OBJECT_KIND_MANIFEST, bytes: garbage }],
+    )
+    let opened_corrupt = open_bundle(seal_content(d, a.clone(), corrupt_content), d, Limits.default())?
+    assert verify_err(opened_corrupt, local.clone(), trust.clone(), Limits.default()) == Error.CorruptObject
+
+    // Entry limit enforced during verification.
+    let mut_limits = Limits.default()
+    mut_limits.max_bundle_entries = 1u64
+    assert verify_err(opened_full, local, trust, mut_limits) == Error.LimitExceeded
+}
+
+// ---------------------------------------------------------------------------
+// Closure selection, maximal tips, and peer relations
+// ---------------------------------------------------------------------------
+
+priv fn dag_refs() -> Vec<bline.snapshot.CheckpointRef> {
+    // n1 <- n2 <- n3, and n4 <- n2 (branch). n5 unrelated root.
+    let id1 = h64("1")
+    let id2 = h64("2")
+    let id3 = h64("3")
+    let id4 = h64("4")
+    let id5 = h64("5")
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    refs.push(bline.snapshot.CheckpointRef { id: id1.clone(), parents: Vec.new<str>() })
+    refs.push(bline.snapshot.CheckpointRef { id: id2.clone(), parents: [id1.clone()] })
+    refs.push(bline.snapshot.CheckpointRef { id: id3.clone(), parents: [id2.clone()] })
+    refs.push(bline.snapshot.CheckpointRef { id: id4.clone(), parents: [id2.clone()] })
+    refs.push(bline.snapshot.CheckpointRef { id: id5.clone(), parents: Vec.new<str>() })
+    return refs
+}
+
+test "cp3 closure: missing checkpoints exclude delivered ancestors; tips and relations are deterministic" {
+    let refs = dag_refs()
+    let id1 = h64("1")
+    let id2 = h64("2")
+    let id3 = h64("3")
+    let id4 = h64("4")
+    let id5 = h64("5")
+
+    let c0 = select_closure(refs.clone(), id3.clone(), Vec.new<str>())
+    if c0 is .Some(c) {
+        assert c.checkpoint_ids == [id1.clone(), id2.clone(), id3.clone()]
+    } else {
+        assert false
+    }
+    let c1 = select_closure(refs.clone(), id3.clone(), [id1.clone()])
+    if c1 is .Some(c) {
+        assert c.checkpoint_ids == [id2.clone(), id3.clone()]
+    } else {
+        assert false
+    }
+    let c2 = select_closure(refs.clone(), id3.clone(), [id2.clone()])
+    if c2 is .Some(c) {
+        assert c.checkpoint_ids == [id3.clone()]
+    } else {
+        assert false
+    }
+    let c3 = select_closure(refs.clone(), id3.clone(), [id3.clone()])
+    if c3 is .Some(c) {
+        assert c.checkpoint_ids.len() == 0u64
+    } else {
+        assert false
+    }
+    assert select_closure(refs.clone(), h64("9"), Vec.new<str>()) is .None
+
+    // Missing parent in refs returns None.
+    let broken = Vec.new<bline.snapshot.CheckpointRef>()
+    broken.push(bline.snapshot.CheckpointRef { id: id1.clone(), parents: [id5.clone()] })
+    assert select_closure(broken, id1.clone(), Vec.new<str>()) is .None
+
+    // Maximal tips remove ancestors and keep branches sorted.
+    assert maximal_tips(refs.clone(), [id1.clone(), id3.clone(), id4.clone()]) == [id3.clone(), id4.clone()]
+    assert maximal_tips(refs.clone(), [id2.clone()]) == [id2.clone()]
+
+    // Relations relative to local head: ahead means local has all peer tips as ancestors.
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), Vec.new<str>()) == Relation.Ahead
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), [id3.clone()]) == Relation.Same
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), [id2.clone()]) == Relation.Ahead
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), [id4.clone()]) == Relation.Diverged
+    assert relation_to_tips(refs.clone(), .Some(id2.clone()), [id3.clone()]) == Relation.Behind
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), [id1.clone(), id4.clone()]) == Relation.Diverged
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), [id5.clone()]) == Relation.Diverged
+    assert relation_to_tips(refs.clone(), .Some(id3.clone()), [id2.clone(), id3.clone()]) == Relation.Same
+    assert relation_to_tips(refs.clone(), .None, Vec.new<str>()) == Relation.Same
+    assert relation_to_tips(refs, .None, [id1.clone()]) == Relation.Behind
+}
+
+test "cp3 closure: selected checkpoints pull only referenced manifests and blobs" {
+    let a = rec_a()
+    let root = make_fixture(a.clone(), Vec.new<str>(), "one\n", "root-message", bline.snapshot.CheckpointKind.Initial)
+    let child_parents = Vec.new<str>()
+    child_parents.push(root.id.clone())
+    let child = make_fixture(a.clone(), child_parents, "two\n", "child-message", bline.snapshot.CheckpointKind.Manual)
+    let cps = Vec.new<bline.snapshot.SignedCheckpoint>()
+    cps.push(root.sc.clone())
+    cps.push(child.sc.clone())
+    let manifests = Vec.new<bline.snapshot.Manifest>()
+    manifests.push(root.manifest.clone())
+    manifests.push(child.manifest.clone())
+
+    let sel = Vec.new<str>()
+    sel.push(child.id.clone())
+    let selected = select_objects(cps.clone(), sel, manifests.clone())
+    if selected is .Some(cl) {
+        let child_mid = bline.snapshot.manifest_id(child.manifest.clone()) ?? ""
+        assert cl.manifest_ids.len() == 1u64 && cl.manifest_ids[0u64] == child_mid
+        assert cl.blob_ids.len() == 1u64 && cl.blob_ids[0u64] == child.blob_id
+    } else {
+        assert false
+    }
+
+    let sel2 = Vec.new<str>()
+    sel2.push(root.id.clone())
+    sel2.push(child.id.clone())
+    let both = select_objects(cps.clone(), sel2, manifests.clone())
+    if both is .Some(cl2) {
+        assert cl2.manifest_ids.len() == 2u64
+        assert cl2.blob_ids.len() == 2u64
+    } else {
+        assert false
+    }
+
+    let root_sel = Vec.new<str>()
+    root_sel.push(root.id.clone())
+    let root_manifests = Vec.new<bline.snapshot.Manifest>()
+    root_manifests.push(root.manifest.clone())
+    assert select_objects(cps.clone(), root_sel, root_manifests) is .None == false
+
+    let root_sc = Vec.new<bline.snapshot.SignedCheckpoint>()
+    root_sc.push(root.sc.clone())
+    let root_id = Vec.new<str>()
+    root_id.push(root.id.clone())
+    let missing = select_objects(root_sc, root_id, Vec.new<bline.snapshot.Manifest>())
+    assert missing is .None
+}
+
+test "cp3 merge_text: disjoint and identical edits merge cleanly; single-side edits win" {
+    let lim = Limits.default()
+    let base = "line1\nline2\nline3\nline4\nline5\n"
+    let ours = "line1-ours\nline2\nline3\nline4\nline5\n"
+    let theirs = "line1\nline2\nline3\nline4\nline5-theirs\n"
+    let r = merge_text(base, ours, theirs, lim)?
+    assert r.clean
+    assert r.conflicts == 0u64
+    assert r.merged == "line1-ours\nline2\nline3\nline4\nline5-theirs\n"
+
+    let same_ours = "line1\nline2-changed\nline3\nline4\nline5\n"
+    let same_theirs = "line1\nline2-changed\nline3\nline4\nline5\n"
+    let r2 = merge_text(base, same_ours, same_theirs, lim)?
+    assert r2.clean
+    assert r2.merged == same_ours
+
+    let r3 = merge_text(base, ours.clone(), base.clone(), lim)?
+    assert r3.clean && r3.merged == ours
+    let r4 = merge_text(base.clone(), base.clone(), theirs.clone(), lim)?
+    assert r4.clean && r4.merged == theirs
+
+    // Symmetric clean result.
+    let r5 = merge_text(base.clone(), theirs, ours, lim)?
+    assert r5.clean
+    assert r5.merged == r.merged
+
+    // Deletion separated from a remote edit by an unchanged line.
+    let db = "a\nb\nc\nd\n"
+    let d_ours = "a\nc\nd\n"
+    let d_theirs = "a\nb\nc\nd-theirs\n"
+    let d = merge_text(db, d_ours, d_theirs, lim)?
+    assert d.clean
+    assert d.merged == "a\nc\nd-theirs\n"
+}
+
+test "cp3 merge_text: same-line and adjacent edits conflict with deterministic markers" {
+    let lim = Limits.default()
+    let base = "a\nb\nc\n"
+    let ours = "a\nb-ours\nc\n"
+    let theirs = "a\nb-theirs\nc\n"
+    let r = merge_text(base, ours, theirs, lim)?
+    assert !r.clean
+    assert r.conflicts == 1u64
+    assert r.merged == "a\n<<<<<<< ours\nb-ours\n=======\nb-theirs\n>>>>>>> theirs\nc\n"
+
+    // Both sides make the same edit: clean, no conflict.
+    let same = merge_text(base.clone(), ours.clone(), ours.clone(), lim)?
+    assert same.clean && same.merged == ours
+
+    // Adjacent edits (line b and line c) are grouped as a conflict.
+    let adj_theirs = "a\nb\nc-theirs\n"
+    let adj = merge_text(base.clone(), ours.clone(), adj_theirs, lim)?
+    assert !adj.clean
+    assert adj.conflicts == 1u64
+    assert adj.merged.contains("<<<<<<< ours")
+    assert adj.merged.contains("b-ours")
+    assert adj.merged.contains("c-theirs")
+
+    // Missing trailing newline on ours side still yields a newline before marker divider.
+    let nonl_base = "a\nb\n"
+    let nonl_ours = "a\nb-ours"
+    let nonl_theirs = "a\nb-theirs\n"
+    let nonl = merge_text(nonl_base, nonl_ours, nonl_theirs, lim)?
+    assert !nonl.clean
+    assert nonl.merged == "a\n<<<<<<< ours\nb-ours\n=======\nb-theirs\n>>>>>>> theirs\n"
+
+    // Empty side additions.
+    let add_base = ""
+    let add_ours = "new-ours\n"
+    let add_theirs = ""
+    let add = merge_text(add_base, add_ours, add_theirs, lim)?
+    assert add.clean && add.merged == "new-ours\n"
+}
+
+test "cp3 merge_text: limits, binary rejection, and mergeability" {
+    let lim = Limits.default()
+    // Limit exceeded (all sides share max_merge_bytes).
+    let mut_tiny = Limits.default()
+    mut_tiny.max_merge_bytes = 4u64
+    assert merge_err("12345", "a", "b", mut_tiny) == Error.LimitExceeded
+    // Line/cell complexity limit.
+    let mut_few_lines = Limits.default()
+    mut_few_lines.max_merge_lines = 2u64
+    assert merge_err("a\nb\nc\n", "a\nb\nc-ours\n", "a\nb\nc\n", mut_few_lines) == Error.TextTooComplex
+    let mut_cells = Limits.default()
+    mut_cells.max_merge_cells = 2u64
+    assert merge_err("a\nb\n", "a\nb\n", "a\nb-x\n", mut_cells) == Error.TextTooComplex
+
+    // Binary NUL in first 8 KiB is not mergeable text.
+    let with_nul = std.bytes.Bytes.new()
+    with_nul.push_str("abc")
+    with_nul.push_byte(0u8)
+    assert !is_mergeable_text(with_nul.view_of(), lim)
+    let bad_utf8 = std.bytes.of_str("bad")
+    bad_utf8[0u64] = 255u8
+    assert !is_mergeable_text(bad_utf8, lim)
+    let ok_bytes = std.bytes.of_str("plain utf8 text\n")
+    assert is_mergeable_text(ok_bytes, lim)
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+test "cp3 property: disjoint line edits always merge cleanly and symmetrically" {
+    verify.property(seed: 7u64, trials: 30u64) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let c = t.draw<u64>()
+        let base = "top\nmid1\nmid2\nmid3\nbottom\n"
+        let ours = "top-"
+        ours.push_u64(a)
+        ours.push("\nmid1\nmid2\nmid3\nbottom\n")
+        let theirs = "top\nmid1\nmid2\nmid3\nbottom-"
+        theirs.push_u64(b)
+        theirs.push("-")
+        theirs.push_u64(c)
+        theirs.push("\n")
+        let r = merge_text(base.clone(), ours.clone(), theirs.clone(), Limits.default())?
+        let expected = "top-"
+        expected.push_u64(a)
+        expected.push("\nmid1\nmid2\nmid3\nbottom-")
+        expected.push_u64(b)
+        expected.push("-")
+        expected.push_u64(c)
+        expected.push("\n")
+        assert r.clean
+        assert r.conflicts == 0u64
+        assert r.merged == expected
+        let sym = merge_text(base, theirs, ours, Limits.default())?
+        assert sym.clean
+        assert sym.merged == expected
+        true
+    }
+}
+
+test "cp3 property: conflicting edits always produce markers and nonnegative counts" {
+    verify.property(seed: 19u64, trials: 25u64) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let base = "one\ntwo\nthree\n"
+        let ours = "one\nours-"
+        ours.push_u64(a)
+        ours.push("\nthree\n")
+        let theirs = "one\ntheirs-"
+        theirs.push_u64(b)
+        theirs.push("\nthree\n")
+        let r = merge_text(base.clone(), ours.clone(), theirs.clone(), Limits.default())?
+        assert !r.clean
+        assert r.conflicts >= 1u64
+        assert r.merged.contains("<<<<<<< ours")
+        assert r.merged.contains("ours-")
+        assert r.merged.contains("theirs-")
+        assert r.merged.contains(">>>>>>> theirs")
+        let same = merge_text(base, ours.clone(), ours, Limits.default())?
+        assert same.clean
+        assert same.conflicts == 0u64
+        true
+    }
+}

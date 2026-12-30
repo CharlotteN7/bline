@@ -764,6 +764,12 @@ pub fn unwrap_key(
     return copy32(opened)
 }
 
+/// Returns the raw 32-byte X25519 secret for local key unwrapping.
+/// Callers must never serialize, log, or return this value.
+pub fn IdentityRecord.encryption_secret_bytes(record: IdentityRecord) -> [u8; 32] {
+    return record.encryption_secret
+}
+
 pub fn core_ready() -> bool {
     return true
 }
