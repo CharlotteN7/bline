@@ -95,3 +95,44 @@ test "cp5 dispatch: masked write/read, checkpoint, errors, and deterministic sta
         assert !m.payload_json.contains("sk-abcdefghijklmnop1234")
     }
 }
+
+@tag("native")
+test "cp5 verification: secret leak checks, scan redaction, log truncation, and skills alignment" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-cp5v-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        let _ = store
+        let secret_path = std.path.join(root.clone(), "secret.txt")
+        bline.engine.atomic_write_mode(secret_path, std.bytes.of_str("key sk-abcdefghijklmnop1234\nmail bob@example.com\n"), 420u32)?
+        let r = dispatch(root.clone(), "safe_read_file".clone(), "{\"path\":\"secret.txt\"}".clone())
+        assert !r.is_error
+        assert r.payload_json.contains("[SECRET_1]")
+        assert !r.payload_json.contains("sk-abcdefghijklmnop1234")
+        let sc = dispatch(root.clone(), "scan_path".clone(), "{\"path\":\"secret.txt\"}".clone())
+        assert !sc.is_error
+        assert sc.payload_json.contains("\"hit\":true")
+        assert !sc.payload_json.contains("sk-abcdefghijklmnop1234")
+        assert !sc.payload_json.contains("bob@example.com")
+        let d = dispatch(root.clone(), "diff".clone(), "{}".clone())
+        assert !d.is_error
+        assert !d.payload_json.contains("sk-abcdefghijklmnop1234")
+        let c1 = dispatch(root.clone(), "checkpoint".clone(), "{\"message\":\"one\"}".clone())
+        assert !c1.is_error
+        let c2 = dispatch(root.clone(), "checkpoint".clone(), "{\"message\":\"two\"}".clone())
+        assert !c2.is_error
+        let lg = dispatch(root.clone(), "log".clone(), "{\"limit\":1}".clone())
+        assert !lg.is_error
+        assert lg.payload_json.contains("\"truncated\":true")
+        let names = tool_names()
+        let s1 = std.sys.Fs.read_text(".opencode/skills/bline/SKILL.md")?
+        let s2 = std.sys.Fs.read_text(".opencode/skills/bline-cli/SKILL.md")?
+        for n in names {
+            assert s1.contains(n.clone())
+            assert s2.contains(n.clone())
+        }
+        assert !s1.contains("restore_text")
+        assert !s2.contains("restore_text")
+    }
+}
