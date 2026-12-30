@@ -1,0 +1,191 @@
+namespace bline.engine;
+
+@derive(Eq, Show)
+pub struct ImportResult {
+    pub checkpoint_id: str,
+    pub head: str,
+    pub message: str,
+    pub files: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_hardlinks: u64,
+    pub skipped_oversize: u64,
+    pub metadata_found: bool,
+}
+
+priv fn ig_read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st_opt = fs_lstat_opt(path.clone())
+    let .Some(st) = st_opt else { return .None }
+    if st.kind != .File || st.len > 4096u64 {
+        return .None
+    }
+    let read_res = try {
+        let b = fs_read_file(path)?
+        b.clone()
+    }
+    let bytes = match read_res {
+        .Ok(v) => v,
+        .Err(_e) => return .None,
+    }
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    return match text_res {
+        .Ok(v) => .Some(v.clone()),
+        .Err(_e) => .None,
+    }
+}
+
+priv fn ig_resolve_git_dir(workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let git_path = std.path.join(workspace.clone(), ".git".clone())
+    let st_opt = fs_lstat_opt(git_path.clone())
+    let .Some(st) = st_opt else { return .None }
+    if st.kind == .Dir {
+        return .Some(git_path)
+    }
+    if st.kind != .File {
+        return .None
+    }
+    let text_opt = ig_read_small(git_path.clone())
+    let .Some(text) = text_opt else { return .None }
+    let trimmed = text.trim()
+    if !trimmed.starts_with("gitdir: ") {
+        return .None
+    }
+    let target = trimmed[8u64..trimmed.len()].trim().clone()
+    if target.len() == 0u64 {
+        return .None
+    }
+    if target.byte(0u64) == 47u8 {
+        return .Some(target)
+    }
+    return .Some(std.path.join(workspace.clone(), target))
+}
+
+priv fn ig_short(commit: str) -> str {
+    let clean = commit.trim().clone()
+    if clean.len() >= 12u64 {
+        return clean[0u64..12u64].clone()
+    }
+    return clean
+}
+
+priv fn ig_first_line(text: str) -> str {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 || text.byte(i) == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    return text[0u64..i].trim().clone()
+}
+
+priv fn ig_branch_label(refname: str) -> str {
+    if refname.starts_with("refs/heads/") {
+        return refname[11u64..refname.len()].clone()
+    }
+    return refname.clone()
+}
+
+pub fn git_metadata_message(git_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let head_path = std.path.join(git_dir.clone(), "HEAD".clone())
+    let head_opt = ig_read_small(head_path)
+    let .Some(head_text) = head_opt else { return .None }
+    let head = ig_first_line(head_text)
+    if head.len() == 0u64 {
+        return .None
+    }
+    let mut_msg = "git import: ".clone()
+    if head.starts_with("ref: ") {
+        let refname = head[5u64..head.len()].trim().clone()
+        let branch = ig_branch_label(refname.clone())
+        let ref_path = std.path.join(git_dir, refname)
+        let ref_opt = ig_read_small(ref_path)
+        if ref_opt is .Some(ref_text) {
+            let short = ig_short(ig_first_line(ref_text))
+            if short.len() >= 12u64 {
+                mut_msg.push(branch.clone())
+                mut_msg.push("@".clone())
+                mut_msg.push(short)
+                return .Some(mut_msg)
+            }
+        }
+        mut_msg.push(branch)
+        mut_msg.push(" (unborn)".clone())
+        return .Some(mut_msg)
+    }
+    let short = ig_short(head)
+    if short.len() >= 12u64 {
+        mut_msg.push("(detached ".clone())
+        mut_msg.push(short)
+        mut_msg.push(")".clone())
+        return .Some(mut_msg)
+    }
+    return .None
+}
+
+priv fn ig_cleanup_bline(bline_root: str) needs { std.sys.Fs } {
+    let res = try {
+        fs_remove_tree(bline_root)?
+    }
+    let _ = res
+}
+
+pub fn import_git(
+    workspace: str,
+    message: str,
+) -> ImportResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random} fails { Error } {
+    let store = bline.store.Store.open(workspace.clone())
+    let bline_root = ws_path(store.clone(), ".bline".clone())
+    if fs_exists(bline_root.clone())? {
+        fail Error.AlreadyInitialized
+    }
+    let git_dir_opt = ig_resolve_git_dir(workspace.clone())
+    let .Some(git_dir) = git_dir_opt else { fail Error.NotGitWorkspace }
+    let meta_opt = git_metadata_message(git_dir)
+    let mut_meta_found = false
+    let mut_msg = "git import: baseline".clone()
+    let trimmed_msg = message.trim().clone()
+    if trimmed_msg.len() > 0u64 {
+        mut_msg = trimmed_msg
+    } else if meta_opt is .Some(meta) {
+        mut_meta_found = true
+        mut_msg = meta.clone()
+    }
+    let init_res = try {
+        let s = bline.store.init_store(workspace.clone())?
+        s.clone()
+    }
+    let store2 = match init_res {
+        .Ok(s) => s,
+        .Err(_e) => {
+            ig_cleanup_bline(bline_root.clone())
+            fail Error.IoFailure
+        },
+    }
+    let cp_res = try {
+        let info = create_checkpoint_locked(
+            store2.clone(),
+            "operator:git-import".clone(),
+            mut_msg.clone(),
+            bline.snapshot.CheckpointKind.Initial,
+        )?
+        info.clone()
+    }
+    let info = match cp_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            ig_cleanup_bline(bline_root.clone())
+            fail e
+        },
+    }
+    return ImportResult {
+        checkpoint_id: info.id.clone(),
+        head: info.id.clone(),
+        message: mut_msg,
+        files: info.files,
+        skipped_symlinks: info.skipped_symlinks,
+        skipped_hardlinks: info.skipped_hardlinks,
+        skipped_oversize: info.skipped_oversize,
+        metadata_found: mut_meta_found,
+    }
+}

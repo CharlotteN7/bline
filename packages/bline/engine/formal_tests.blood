@@ -1,0 +1,222 @@
+namespace bline.engine;
+
+// ---------------------------------------------------------------------------
+// Finite rewind-safety model (CP4 chapter E)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum RewindBug {
+    None,
+    OmitPreRestore,
+    SkipTombstone,
+    DeleteIgnored,
+    ModifyReserved,
+    FollowSymlink,
+    AdvanceHeadOnInvalid,
+    TrustStaleCache,
+}
+
+@derive(Copy, Eq, Show)
+priv struct RewindModel {
+    bug: RewindBug,
+}
+
+// Abstract rewind state. `files` holds three tracked slots with values
+// 0=absent, 1=v1, 2=v2. ignored=reserved=1 mark untracked protected entries.
+// op_kind: 0 initial, 1 valid rewind, 2 invalid target request.
+@derive(std.Eq, std.Hash)
+priv struct RewindState {
+    files: [u8; 3],
+    ignored: u8,
+    reserved: u8,
+    pre_restore: bool,
+    rewinds: u8,
+    symlink_writes: u8,
+    op_kind: u8,
+    target: u8,
+    done: bool,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum RewindAct {
+    Rewind { target: u8 },
+    RewindInvalid,
+}
+
+priv fn rewind_init() -> RewindState {
+    return RewindState {
+        files: [2u8, 1u8, 2u8],
+        ignored: 1u8,
+        reserved: 1u8,
+        pre_restore: false,
+        rewinds: 0u8,
+        symlink_writes: 0u8,
+        op_kind: 0u8,
+        target: 0u8,
+        done: false,
+    }
+}
+
+priv fn target_files(target: u8) -> [u8; 3] {
+    if target == 0u8 {
+        return [1u8, 1u8, 0u8]
+    }
+    if target == 1u8 {
+        return [2u8, 0u8, 1u8]
+    }
+    return [1u8, 0u8, 0u8]
+}
+
+priv fn rewind_fail(mut out: Vec<verify.FailureId>, name: str) {
+    out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom(name.clone())))
+}
+
+impl verify.Model<RewindState, RewindAct> for RewindModel {
+    fn init(_m: Self, mut out: Vec<RewindState>) {
+        out.push(rewind_init())
+    }
+
+    fn actions(_m: Self, s: RewindState, mut out: Vec<RewindAct>) {
+        if s.done {
+            return
+        }
+        let t = 0u8
+        while t < 3u8 {
+            out.push(.Rewind { target: t })
+            t += 1u8
+        }
+        out.push(.RewindInvalid)
+    }
+
+    fn step(m: Self, state: RewindState, a: RewindAct) -> Option<RewindState> {
+        if state.done {
+            return .None
+        }
+        match a {
+            .Rewind { target } => {
+                let next = state.clone()
+                next.done = true
+                next.op_kind = 1u8
+                next.target = target
+                next.rewinds = 1u8
+                next.pre_restore = m.bug != RewindBug.OmitPreRestore
+                let tf = target_files(target)
+                next.files = tf.clone()
+                if m.bug == RewindBug.SkipTombstone {
+                    let i = 0u64
+                    while i < 3u64 {
+                        if tf[i] == 0u8 {
+                            next.files[i] = state.files[i]
+                        }
+                        i += 1u64
+                    }
+                }
+                if m.bug == RewindBug.DeleteIgnored {
+                    next.ignored = 0u8
+                }
+                if m.bug == RewindBug.ModifyReserved {
+                    next.reserved = 2u8
+                }
+                if m.bug == RewindBug.FollowSymlink {
+                    next.symlink_writes = 1u8
+                }
+                if m.bug == RewindBug.TrustStaleCache {
+                    next.files = state.files.clone()
+                }
+                .Some(next)
+            }
+            .RewindInvalid => {
+                let next = state.clone()
+                next.done = true
+                next.op_kind = 2u8
+                next.target = 9u8
+                next.rewinds = 0u8
+                next.pre_restore = false
+                if m.bug == RewindBug.AdvanceHeadOnInvalid {
+                    next.rewinds = 1u8
+                }
+                if m.bug == RewindBug.TrustStaleCache {
+                    next.files = state.files.clone()
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RewindState, mut out: Vec<verify.FailureId>) {
+        if s.op_kind == 1u8 {
+            if !s.pre_restore {
+                rewind_fail(mut out, "pre_restore_recorded")
+            }
+            let tf = target_files(s.target)
+            if s.files != tf {
+                rewind_fail(mut out, "rewind_matches_target")
+            }
+            if s.rewinds != 1u8 {
+                rewind_fail(mut out, "rewind_checkpoint_recorded")
+            }
+            if s.ignored != 1u8 {
+                rewind_fail(mut out, "ignored_untouched")
+            }
+            if s.reserved != 1u8 {
+                rewind_fail(mut out, "reserved_untouched")
+            }
+            if s.symlink_writes != 0u8 {
+                rewind_fail(mut out, "no_symlink_writes")
+            }
+        }
+        if s.op_kind == 2u8 {
+            if s.rewinds != 0u8 {
+                rewind_fail(mut out, "invalid_rewind_rejected")
+            }
+            if s.files != rewind_init().files {
+                rewind_fail(mut out, "invalid_rewind_unchanged")
+            }
+            if s.pre_restore {
+                rewind_fail(mut out, "invalid_rewind_no_checkpoint")
+            }
+        }
+        if s.ignored != 1u8 {
+            rewind_fail(mut out, "ignored_untouched")
+        }
+        if s.reserved != 1u8 {
+            rewind_fail(mut out, "reserved_untouched")
+        }
+        if s.symlink_writes != 0u8 {
+            rewind_fail(mut out, "no_symlink_writes")
+        }
+    }
+}
+
+test "cp4 model: rewind safety invariants are exhaustive" {
+    let model = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.None })
+    let space = model.explore(.{ name: "bline_rewind_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "cp4 model: rewind safety mutants are caught" {
+    let m1 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.OmitPreRestore })
+    let r1 = m1.try_explore(.{ name: "bline_rewind_mut_pre", deadlock: false })
+    let m2 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.SkipTombstone })
+    let r2 = m2.try_explore(.{ name: "bline_rewind_mut_tombstone", deadlock: false })
+    let m3 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.DeleteIgnored })
+    let r3 = m3.try_explore(.{ name: "bline_rewind_mut_ignored", deadlock: false })
+    let m4 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.ModifyReserved })
+    let r4 = m4.try_explore(.{ name: "bline_rewind_mut_reserved", deadlock: false })
+    let m5 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.FollowSymlink })
+    let r5 = m5.try_explore(.{ name: "bline_rewind_mut_symlink", deadlock: false })
+    let m6 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.AdvanceHeadOnInvalid })
+    let r6 = m6.try_explore(.{ name: "bline_rewind_mut_invalid", deadlock: false })
+    let m7 = verify.spec<RewindModel, RewindState, RewindAct>(RewindModel { bug: RewindBug.TrustStaleCache })
+    let r7 = m7.try_explore(.{ name: "bline_rewind_mut_cache", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("omit_pre_restore", r1.verdict, .{}),
+        verify.breaks("skip_tombstone", r2.verdict, .{}),
+        verify.breaks("delete_ignored", r3.verdict, .{}),
+        verify.breaks("modify_reserved", r4.verdict, .{}),
+        verify.breaks("follow_symlink", r5.verdict, .{}),
+        verify.breaks("advance_head_on_invalid", r6.verdict, .{}),
+        verify.breaks("trust_stale_cache", r7.verdict, .{}),
+    ])
+}

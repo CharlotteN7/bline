@@ -1,6 +1,1161 @@
-namespace bline.store
+namespace bline.store;
 
-/// CP0 skeleton marker; replaced by the durable store in CP4.
+// ---------------------------------------------------------------------------
+// Errors and constants
+// ---------------------------------------------------------------------------
+
+pub const STORE_VERSION: u64 = 1u64;
+pub const DIR_MODE: u32 = 448u32;   // 0700
+pub const FILE_MODE: u32 = 384u32;  // 0600
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    AlreadyInitialized,
+    NotInitialized,
+    UnsupportedVersion,
+    InvalidConfig,
+    Busy,
+    MissingObject,
+    CorruptStore,
+    InvalidArgument,
+    InvalidRecord,
+    IoFailure,
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and limits
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct Limits {
+    pub max_file_bytes: u64,
+    pub max_files: u64,
+    pub max_total_bytes: u64,
+    pub max_read_bytes: u64,
+    pub max_diff_bytes: u64,
+    pub max_text_bytes: u64,
+    pub max_message_bytes: u64,
+    pub max_bundle_bytes: u64,
+    pub max_bundle_entries: u64,
+}
+
+pub fn Limits.default() -> Limits {
+    return Limits {
+        max_file_bytes: 8388608u64,
+        max_files: 10000u64,
+        max_total_bytes: 67108864u64,
+        max_read_bytes: 1048576u64,
+        max_diff_bytes: 262144u64,
+        max_text_bytes: 4194304u64,
+        max_message_bytes: 4096u64,
+        max_bundle_bytes: 67108864u64,
+        max_bundle_entries: 20000u64,
+    }
+}
+
+pub fn validate_limits(limits: Limits) -> Option<Error> {
+    if limits.max_file_bytes == 0u64 || limits.max_files == 0u64 || limits.max_total_bytes == 0u64 ||
+        limits.max_read_bytes == 0u64 || limits.max_diff_bytes == 0u64 || limits.max_text_bytes == 0u64 ||
+        limits.max_message_bytes == 0u64 || limits.max_bundle_bytes == 0u64 || limits.max_bundle_entries == 0u64 {
+        return .Some(Error.InvalidConfig)
+    }
+    if limits.max_message_bytes > bline.snapshot.MAX_MESSAGE_BYTES {
+        return .Some(Error.InvalidConfig)
+    }
+    if limits.max_file_bytes > limits.max_total_bytes {
+        return .Some(Error.InvalidConfig)
+    }
+    return .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    pub version: u64,
+    pub ignore_globs: Vec<str>,
+    pub limits: Limits,
+}
+
+pub fn Config.default() -> Config {
+    return Config { version: STORE_VERSION, ignore_globs: Vec.new<str>(), limits: Limits.default() }
+}
+
+pub fn validate_config(config: Config) -> Option<Error> {
+    if config.version != STORE_VERSION {
+        return .Some(Error.UnsupportedVersion)
+    }
+    if validate_limits(config.limits) is .Some(_e) {
+        return .Some(Error.InvalidConfig)
+    }
+    for g in config.ignore_globs {
+        if g.len() == 0u64 {
+            return .Some(Error.InvalidConfig)
+        }
+        if bline.snapshot.parse_ignore_rule("", g) is .None {
+            return .Some(Error.InvalidConfig)
+        }
+    }
+    return .None
+}
+
+// ---------------------------------------------------------------------------
+// Store handle and path helpers
+// ---------------------------------------------------------------------------
+
+pub struct Store {
+    pub workspace: str,
+}
+
+pub fn Store.open(workspace: str) -> Store {
+    return Store { workspace: workspace.clone() }
+}
+
+pub fn Store.bline_dir(store: Store) -> str {
+    return std.path.join(store.workspace, ".bline")
+}
+
+pub fn Store.config_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "config.json")
+}
+
+pub fn Store.head_path(store: Store) -> str {
+    return std.path.join(std.path.join(Store.bline_dir(store), "refs"), "head")
+}
+
+pub fn Store.vault_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "vault.json")
+}
+
+pub fn Store.identity_path(store: Store) -> str {
+    return std.path.join(std.path.join(Store.bline_dir(store), "keys"), "identity.json")
+}
+
+pub fn Store.trust_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "trust.json")
+}
+
+pub fn Store.remotes_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "remotes.json")
+}
+
+pub fn Store.merge_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "merge.json")
+}
+
+pub fn Store.cache_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "scan_cache.json")
+}
+
+pub fn Store.lock_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "lock")
+}
+
+pub fn Store.tmp_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "tmp")
+}
+
+pub fn object_path(store: Store, id: str) -> str {
+    return std.path.join(std.path.join(std.path.join(Store.bline_dir(store), "objects"), id[0u64..2u64].clone()), id[2u64..id.len()].clone())
+}
+
+pub fn object_shard(store: Store, id: str) -> str {
+    return std.path.join(std.path.join(Store.bline_dir(store), "objects"), id[0u64..2u64].clone())
+}
+
+pub fn checkpoint_path(store: Store, id: str) -> str {
+    let name = id.clone()
+    name.push(".json")
+    return std.path.join(std.path.join(Store.bline_dir(store), "checkpoints"), name)
+}
+
+pub fn remote_state_dir(store: Store, remote: str) -> str {
+    return std.path.join(std.path.join(Store.bline_dir(store), "remotes"), remote)
+}
+
+pub fn remote_state_path(store: Store, remote: str) -> str {
+    return std.path.join(remote_state_dir(store, remote), "state.json")
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem primitives (callers hold no lock; store primitives are unlocked)
+// ---------------------------------------------------------------------------
+
+priv fn io_fail() -> Error {
+    return Error.IoFailure
+}
+
+pub fn exists_check(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+}
+
+pub fn read_string(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bytes(path)?
+    let res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    let present: bool = match exists_res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+    if present {
+        return
+    }
+    let create_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, DIR_MODE)
+    match create_res {
+        .Ok(_) => return,
+        .Err(_e) => fail io_fail(),
+    }
+}
+
+pub fn remove_if_exists(path: str) needs { std.sys.Fs } fails { Error } {
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    let present: bool = match exists_res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+    if present == false {
+        return
+    }
+    let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match rm_res {
+        .Ok(_) => return,
+        .Err(_e) => fail io_fail(),
+    }
+}
+
+pub fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries: Vec<std.sys.DirEntry> = match res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+    let out = Vec.new<str>()
+    for e in entries {
+        out.push(e.name.clone())
+    }
+    out.sort()
+    return out
+}
+
+/// Atomic owner-only file write via temp file + durable rename.
+pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let create_res: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, FILE_MODE)
+    let af: std.sys.AtomicFile = match create_res {
+        .Ok(f) => f,
+        .Err(_e) => fail io_fail(),
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(af, bytes)
+    match write_res {
+        .Ok(_) => (),
+        .Err(_e) => {
+            std.sys.AtomicFile.abort(move af)
+            fail io_fail()
+        },
+    }
+    let commit_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)
+    match commit_res {
+        .Ok(_) => return,
+        .Err(_e) => fail io_fail(),
+    }
+}
+
+pub fn atomic_write_string(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let bytes: [u8] = text
+    atomic_write(path, bytes)?
+}
+
+// ---------------------------------------------------------------------------
+// Exclusive mutation lock: `.bline/lock` is an atomically created marker file.
+// A leftover marker (crashed process) blocks all mutations until removed.
+// ---------------------------------------------------------------------------
+
+pub struct StoreLock {
+    priv marker_path: str,
+}
+
+pub fn Store.acquire_lock(store: Store) -> StoreLock needs { std.sys.Fs } fails { Error } {
+    let path = Store.lock_path(store)
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        std.sys.OpenHow.ReadWriteCreateNew,
+        FILE_MODE,
+    )
+    let fd: std.os.Fd = match open_res {
+        .Ok(f) => f,
+        .Err(_e) => fail Error.Busy,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    return StoreLock { marker_path: path }
+}
+
+pub fn Store.release_lock(lock: StoreLock) needs { std.sys.Fs } {
+    let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(lock.marker_path)
+    match rm_res {
+        .Ok(_) => (),
+        .Err(_e) => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initialization and config
+// ---------------------------------------------------------------------------
+
+pub fn init_store(workspace: str) -> Store needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let store = Store { workspace: workspace.clone() }
+    let root = Store.bline_dir(store)
+    if exists_check(root)? {
+        fail Error.AlreadyInitialized
+    }
+    ensure_dir(root)?
+    ensure_dir(std.path.join(root, "objects"))?
+    ensure_dir(std.path.join(root, "checkpoints"))?
+    ensure_dir(std.path.join(root, "refs"))?
+    ensure_dir(std.path.join(root, "keys"))?
+    ensure_dir(std.path.join(root, "remotes"))?
+    ensure_dir(std.path.join(root, "tmp"))?
+    // Generate Ed25519 + X25519 key material from host CSPRNG.
+    let random_inner = try {
+        let b = std.sys.Random.bytes(64u64)?
+        b.clone()
+    }
+    let random_res = match random_inner {
+        .Ok(b) => b,
+        .Err(_e) => fail Error.IoFailure,
+    }
+    if random_res.len() != 64u64 {
+        fail Error.IoFailure
+    }
+    let random_bytes = random_res.view_of()
+    let signing_seed: [u8; 32] = [0u8; 32]
+    let encryption_secret: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        signing_seed[i] = random_bytes[i]
+        encryption_secret[i] = random_bytes[32u64 + i]
+        i += 1u64
+    }
+    let record = bline.identity.identity_from_seeds(signing_seed, encryption_secret)
+    let secret_json = encode_identity_checked(record.clone())?
+    atomic_write_string(Store.identity_path(store), secret_json)?
+    let cfg_json = std.json.encode(Config.default())
+    atomic_write_string(Store.config_path(store), cfg_json)?
+    let vault_json = std.json.encode(vault_to_wire(Vault_empty()))
+    atomic_write_string(Store.vault_path(store), vault_json)?
+    let trust_json = encode_trust_checked(bline.identity.TrustStore.empty())?
+    atomic_write_string(Store.trust_path(store), trust_json)?
+    let remotes_json = std.json.encode(RemotesFile { version: STORE_VERSION, remotes: Vec.new<RemoteConfig>() })
+    atomic_write_string(Store.remotes_path(store), remotes_json)?
+    return store
+}
+
+pub fn encode_identity_checked(record: bline.identity.IdentityRecord) -> str fails { Error } {
+    let res = try {
+        bline.identity.encode_identity_secret(record)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+}
+
+pub fn encode_trust_checked(trust: bline.identity.TrustStore) -> str fails { Error } {
+    let res = try {
+        bline.identity.encode_trust_store(trust)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+}
+
+pub fn Store.load_config(store: Store) -> Config needs { std.sys.Fs } fails { Error } {
+    let path = Store.config_path(store)
+    if exists_check(path)? == false {
+        fail Error.NotInitialized
+    }
+    let text = read_string(path)?
+    let wire: Config = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if validate_config(wire.clone()) is .Some(err) {
+        fail err
+    }
+    let canonical = std.json.encode(wire.clone())
+    if canonical != text {
+        fail Error.CorruptStore
+    }
+    return wire
+}
+
+pub fn Store.save_config(store: Store, config: Config) needs { std.sys.Fs } fails { Error } {
+    if validate_config(config.clone()) is .Some(err) {
+        fail err
+    }
+    let text = std.json.encode(config)
+    atomic_write_string(Store.config_path(store), text)?
+}
+
+// ---------------------------------------------------------------------------
+// Objects: raw blobs and canonical manifests share content-addressed storage
+// ---------------------------------------------------------------------------
+
+pub fn Store.has_object(store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(id, 64u64) {
+        return false
+    }
+    return exists_check(object_path(store, id))?
+}
+
+pub fn Store.read_object(store: Store, id: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(id, 64u64) {
+        fail Error.CorruptStore
+    }
+    let path = object_path(store, id)
+    if exists_check(path)? == false {
+        fail Error.MissingObject
+    }
+    let bytes = read_bytes(path)?
+    let computed = bline.snapshot.hex_encode(std.hash.blake3(bytes.clone()))
+    if computed != id {
+        fail Error.CorruptStore
+    }
+    return bytes
+}
+
+/// Writes an immutable content-addressed object. Never overwrites an existing
+/// object; an existing object must verify to the same id.
+pub fn Store.write_object(store: Store, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(id, 64u64) {
+        fail Error.InvalidArgument
+    }
+    let computed = bline.snapshot.hex_encode(std.hash.blake3(bytes.clone()))
+    if computed != id {
+        fail Error.InvalidArgument
+    }
+    let path = object_path(store, id)
+    if exists_check(path)? {
+        let existing = read_bytes(path)?
+        let existing_id = bline.snapshot.hex_encode(std.hash.blake3(existing))
+        if existing_id != id {
+            fail Error.CorruptStore
+        }
+        return
+    }
+    ensure_dir(object_shard(store, id))?
+    atomic_write(path, bytes)?
+}
+
+pub fn Store.write_blob(store: Store, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let id = bline.snapshot.blob_id(bytes.clone())
+    Store.write_object(store, id, bytes)?
+}
+
+pub fn Store.write_manifest(store: Store, manifest: bline.snapshot.Manifest) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.snapshot.encode_manifest(manifest.clone())?
+    }
+    let text: str = match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let bytes: [u8] = text
+    let id = bline.snapshot.hex_encode(std.hash.blake3(bytes.clone()))
+    Store.write_object(store, id, bytes)?
+}
+
+pub fn Store.read_manifest(store: Store, id: str) -> bline.snapshot.Manifest needs { std.sys.Fs } fails { Error } {
+    let bytes = Store.read_object(store, id)?
+    let text_res = try {
+        std.bytes.to_str(bytes)?
+    }
+    let text: str = match text_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let res = try {
+        bline.snapshot.decode_manifest(text)?
+    }
+    let manifest: bline.snapshot.Manifest = match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let mid_res = try {
+        bline.snapshot.manifest_id(manifest.clone())?
+    }
+    let mid: str = match mid_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    if mid != id {
+        fail Error.CorruptStore
+    }
+    return manifest
+}
+
+// ---------------------------------------------------------------------------
+// Signed checkpoints and head ref
+// ---------------------------------------------------------------------------
+
+pub fn Store.write_checkpoint(store: Store, sc: bline.snapshot.SignedCheckpoint) needs { std.sys.Fs } fails { Error } {
+    let id_res = try {
+        bline.snapshot.checkpoint_id(sc.payload.clone())?
+    }
+    let id: str = match id_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let enc_res = try {
+        bline.snapshot.encode_signed_checkpoint(sc.clone())?
+    }
+    let text: str = match enc_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let path = checkpoint_path(store, id)
+    if exists_check(path)? {
+        let existing = Store.read_checkpoint(store, id)?
+        let existing_enc = encode_signed_checked(existing)?
+        if existing_enc != text {
+            fail Error.CorruptStore
+        }
+        return
+    }
+    ensure_dir(std.path.join(Store.bline_dir(store), "checkpoints"))?
+    atomic_write_string(path, text)?
+}
+
+priv fn encode_signed_checked(sc: bline.snapshot.SignedCheckpoint) -> str fails { Error } {
+    let res = try {
+        bline.snapshot.encode_signed_checkpoint(sc)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+}
+
+pub fn Store.read_checkpoint(store: Store, id: str) -> bline.snapshot.SignedCheckpoint needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(id, 64u64) {
+        fail Error.CorruptStore
+    }
+    let path = checkpoint_path(store, id)
+    if exists_check(path)? == false {
+        fail Error.MissingObject
+    }
+    let text = read_string(path)?
+    let res = try {
+        bline.snapshot.decode_signed_checkpoint(text)?
+    }
+    let sc: bline.snapshot.SignedCheckpoint = match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let id_res = try {
+        bline.snapshot.checkpoint_id(sc.payload.clone())?
+    }
+    let computed: str = match id_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    if computed != id {
+        fail Error.CorruptStore
+    }
+    return sc
+}
+
+pub fn Store.list_checkpoint_ids(store: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.join(Store.bline_dir(store), "checkpoints")
+    let names = list_names(dir)?
+    let out = Vec.new<str>()
+    for name in names {
+        if name.len() == 69u64 && name.ends_with(".json") {
+            let id = name[0u64..64u64].clone()
+            if bline.snapshot.is_lower_hex(id.clone(), 64u64) {
+                out.push(id)
+            }
+        }
+    }
+    return out
+}
+
+pub fn Store.load_head(store: Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let path = Store.head_path(store)
+    if exists_check(path)? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let id = text.trim().clone()
+    if !bline.snapshot.is_lower_hex(id.clone(), 64u64) {
+        fail Error.CorruptStore
+    }
+    return .Some(id)
+}
+
+pub fn Store.set_head(store: Store, id: str) needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(id, 64u64) {
+        fail Error.InvalidArgument
+    }
+    ensure_dir(std.path.join(Store.bline_dir(store), "refs"))?
+    atomic_write_string(Store.head_path(store), id.clone())?
+}
+
+// ---------------------------------------------------------------------------
+// Vault persistence
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct VaultEntryWire {
+    pub tag: str,
+    pub index: u64,
+    pub value: str,
+    pub custom: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VaultWire {
+    pub version: u64,
+    pub entries: Vec<VaultEntryWire>,
+}
+
+fn Vault_empty() -> bline.mask.Vault {
+    return bline.mask.Vault { version: 1u64, entries: Vec.new<bline.mask.VaultEntry>() }
+}
+
+fn vault_to_wire(vault: bline.mask.Vault) -> VaultWire {
+    let entries = Vec.new<VaultEntryWire>()
+    for e in vault.entries {
+        entries.push(VaultEntryWire {
+            tag: e.tag.clone(),
+            index: e.index,
+            value: e.value.clone(),
+            custom: e.custom,
+        })
+    }
+    return VaultWire { version: vault.version, entries: entries }
+}
+
+fn vault_from_wire(wire: VaultWire) -> bline.mask.Vault fails { Error } {
+    if wire.version != 1u64 {
+        fail Error.CorruptStore
+    }
+    let entries = Vec.new<bline.mask.VaultEntry>()
+    let i = 0u64
+    while i < wire.entries.len() {
+        let e = wire.entries[i]
+        if e.index == 0u64 || e.value.len() == 0u64 || e.value.len() > bline.mask.CUSTOM_VALUE_MAX_BYTES {
+            fail Error.CorruptStore
+        }
+        let builtin = bline.mask.is_builtin_tag(e.tag.clone())
+        if builtin {
+            if e.custom {
+                fail Error.CorruptStore
+            }
+        } else if !bline.mask.valid_custom_label(e.tag.clone()) || !e.custom {
+            fail Error.CorruptStore
+        }
+        let j = i + 1u64
+        while j < wire.entries.len() {
+            let f = wire.entries[j]
+            if (e.tag == f.tag && e.index == f.index) || (e.tag == f.tag && e.value == f.value) {
+                fail Error.CorruptStore
+            }
+            j += 1u64
+        }
+        entries.push(bline.mask.VaultEntry {
+            tag: e.tag.clone(),
+            index: e.index,
+            value: e.value.clone(),
+            custom: e.custom,
+        })
+        i += 1u64
+    }
+    return bline.mask.Vault { version: 1u64, entries: entries }
+}
+
+pub fn Store.load_vault(store: Store) -> bline.mask.Vault needs { std.sys.Fs } fails { Error } {
+    let path = Store.vault_path(store)
+    if exists_check(path)? == false {
+        fail Error.CorruptStore
+    }
+    let text = read_string(path)?
+    let wire: VaultWire = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    let canonical = std.json.encode(wire.clone())
+    if canonical != text {
+        fail Error.CorruptStore
+    }
+    return vault_from_wire(wire)?
+}
+
+pub fn Store.save_vault(store: Store, vault: bline.mask.Vault) needs { std.sys.Fs } fails { Error } {
+    let wire = vault_to_wire(vault)
+    let canonical = std.json.encode(wire.clone())
+    let decoded: VaultWire = try {
+        std.json.decode(canonical.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    let _validated = vault_from_wire(decoded)?
+    atomic_write_string(Store.vault_path(store), canonical)?
+}
+
+// ---------------------------------------------------------------------------
+// Local identity, trust store, and remote configuration
+// ---------------------------------------------------------------------------
+
+pub fn Store.load_identity(store: Store) -> bline.identity.IdentityRecord needs { std.sys.Fs } fails { Error } {
+    let path = Store.identity_path(store)
+    if exists_check(path)? == false {
+        fail Error.NotInitialized
+    }
+    let text = read_string(path)?
+    let res = try {
+        bline.identity.decode_identity_secret(text)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+}
+
+pub fn Store.save_identity(store: Store, record: bline.identity.IdentityRecord) needs { std.sys.Fs } fails { Error } {
+    let text = encode_identity_checked(record)?
+    ensure_dir(std.path.join(Store.bline_dir(store), "keys"))?
+    atomic_write_string(Store.identity_path(store), text)?
+}
+
+pub fn Store.load_trust(store: Store) -> bline.identity.TrustStore needs { std.sys.Fs } fails { Error } {
+    let path = Store.trust_path(store)
+    if exists_check(path)? == false {
+        fail Error.NotInitialized
+    }
+    let text = read_string(path)?
+    let res = try {
+        bline.identity.decode_trust_store(text)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+}
+
+pub fn Store.save_trust(store: Store, trust: bline.identity.TrustStore) needs { std.sys.Fs } fails { Error } {
+    if bline.identity.validate_trust_store(trust.clone()) is .Some(_e) {
+        fail Error.InvalidRecord
+    }
+    let text = encode_trust_checked(trust)?
+    atomic_write_string(Store.trust_path(store), text)?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RemoteConfig {
+    pub name: str,
+    pub kind: str,
+    pub path: str,
+    pub recipients: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RemotesFile {
+    pub version: u64,
+    pub remotes: Vec<RemoteConfig>,
+}
+
+fn remote_name_ok(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        return false
+    }
+    let i = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 95u8) {
+            return false
+        }
+        i += 1u64
+    }
+    return name != "." && name != ".."
+}
+
+pub fn validate_remote_config(remote: RemoteConfig) -> Option<Error> {
+    if !remote_name_ok(remote.name) {
+        return .Some(Error.InvalidRecord)
+    }
+    if remote.kind != "dir" {
+        return .Some(Error.InvalidRecord)
+    }
+    if remote.path.len() == 0u64 || remote.path.byte(0u64) != 47u8 {
+        return .Some(Error.InvalidRecord)
+    }
+    if remote.path.contains("\u{0}") {
+        return .Some(Error.InvalidRecord)
+    }
+    let normalized = std.path.normalize(remote.path.clone())
+    if normalized != remote.path {
+        return .Some(Error.InvalidRecord)
+    }
+    let i = 0u64
+    while i < remote.recipients.len() {
+        if !bline.snapshot.is_lower_hex(remote.recipients[i], 64u64) {
+            return .Some(Error.InvalidRecord)
+        }
+        let j = i + 1u64
+        while j < remote.recipients.len() {
+            if remote.recipients[i] == remote.recipients[j] {
+                return .Some(Error.InvalidRecord)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn validate_remotes(remotes: Vec<RemoteConfig>) -> Option<Error> {
+    let i = 0u64
+    while i < remotes.len() {
+        if validate_remote_config(remotes[i].clone()) is .Some(err) {
+            return .Some(err)
+        }
+        let j = i + 1u64
+        while j < remotes.len() {
+            if remotes[i].name == remotes[j].name {
+                return .Some(Error.InvalidRecord)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn Store.load_remotes(store: Store) -> Vec<RemoteConfig> needs { std.sys.Fs } fails { Error } {
+    let path = Store.remotes_path(store)
+    if exists_check(path)? == false {
+        return Vec.new<RemoteConfig>()
+    }
+    let text = read_string(path)?
+    let wire: RemotesFile = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if wire.version != STORE_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    if validate_remotes(wire.remotes.clone()) is .Some(_e) {
+        fail Error.CorruptStore
+    }
+    let canonical = std.json.encode(wire.clone())
+    if canonical != text {
+        fail Error.CorruptStore
+    }
+    return wire.remotes.clone()
+}
+
+pub fn Store.save_remotes(store: Store, remotes: Vec<RemoteConfig>) needs { std.sys.Fs } fails { Error } {
+    if validate_remotes(remotes.clone()) is .Some(err) {
+        fail err
+    }
+    let file = RemotesFile { version: STORE_VERSION, remotes: remotes.clone() }
+    atomic_write_string(Store.remotes_path(store), std.json.encode(file))?
+}
+
+pub fn Store.find_remote(store: Store, name: str) -> Option<RemoteConfig> needs { std.sys.Fs } fails { Error } {
+    let remotes = Store.load_remotes(store)?
+    for r in remotes {
+        if r.name == name {
+            return .Some(r.clone())
+        }
+    }
+    return .None
+}
+
+pub fn Store.add_remote(store: Store, remote: RemoteConfig) needs { std.sys.Fs } fails { Error } {
+    if validate_remote_config(remote.clone()) is .Some(err) {
+        fail err
+    }
+    let remotes = Store.load_remotes(store)?
+    for r in remotes.clone() {
+        if r.name == remote.name {
+            fail Error.InvalidRecord
+        }
+    }
+    let next = remotes.clone()
+    next.push(remote.clone())
+    Store.save_remotes(store, next)?
+}
+
+// ---------------------------------------------------------------------------
+// Remote sync state (delivery ledger, processed bundles, imported peer tips)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct DeliveredEntry {
+    pub recipient_key_id: str,
+    pub checkpoint_ids: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PeerTip {
+    pub author_key_id: str,
+    pub tips: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RemoteState {
+    pub version: u64,
+    pub remote: str,
+    pub delivered: Vec<DeliveredEntry>,
+    pub processed: Vec<str>,
+    pub peer_tips: Vec<PeerTip>,
+}
+
+pub fn RemoteState.empty(remote: str) -> RemoteState {
+    return RemoteState {
+        version: STORE_VERSION,
+        remote: remote.clone(),
+        delivered: Vec.new<DeliveredEntry>(),
+        processed: Vec.new<str>(),
+        peer_tips: Vec.new<PeerTip>(),
+    }
+}
+
+pub fn validate_remote_state(state: RemoteState) -> Option<Error> {
+    if state.version != STORE_VERSION {
+        return .Some(Error.UnsupportedVersion)
+    }
+    if !remote_name_ok(state.remote) {
+        return .Some(Error.CorruptStore)
+    }
+    let i = 0u64
+    while i < state.delivered.len() {
+        let d = state.delivered[i]
+        if !bline.snapshot.is_lower_hex(d.recipient_key_id, 64u64) {
+            return .Some(Error.CorruptStore)
+        }
+        for cid in d.checkpoint_ids {
+            if !bline.snapshot.is_lower_hex(cid, 64u64) {
+                return .Some(Error.CorruptStore)
+            }
+        }
+        let j = i + 1u64
+        while j < state.delivered.len() {
+            if state.delivered[i].recipient_key_id == state.delivered[j].recipient_key_id {
+                return .Some(Error.CorruptStore)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    for b in state.processed {
+        if !bline.snapshot.is_lower_hex(b, 64u64) {
+            return .Some(Error.CorruptStore)
+        }
+    }
+    let p = 0u64
+    while p < state.peer_tips.len() {
+        let pt = state.peer_tips[p]
+        if !bline.snapshot.is_lower_hex(pt.author_key_id, 64u64) {
+            return .Some(Error.CorruptStore)
+        }
+        for tip in pt.tips {
+            if !bline.snapshot.is_lower_hex(tip, 64u64) {
+                return .Some(Error.CorruptStore)
+            }
+        }
+        let q = p + 1u64
+        while q < state.peer_tips.len() {
+            if state.peer_tips[p].author_key_id == state.peer_tips[q].author_key_id {
+                return .Some(Error.CorruptStore)
+            }
+            q += 1u64
+        }
+        p += 1u64
+    }
+    return .None
+}
+
+pub fn Store.load_remote_state(store: Store, remote: str) -> RemoteState needs { std.sys.Fs } fails { Error } {
+    if !remote_name_ok(remote) {
+        fail Error.InvalidArgument
+    }
+    let path = remote_state_path(store, remote)
+    if exists_check(path)? == false {
+        return RemoteState.empty(remote)
+    }
+    let text = read_string(path)?
+    let state: RemoteState = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if validate_remote_state(state.clone()) is .Some(err) {
+        fail err
+    }
+    if state.remote != remote {
+        fail Error.CorruptStore
+    }
+    let canonical = std.json.encode(state.clone())
+    if canonical != text {
+        fail Error.CorruptStore
+    }
+    return state
+}
+
+pub fn Store.save_remote_state(store: Store, state: RemoteState) needs { std.sys.Fs } fails { Error } {
+    if validate_remote_state(state.clone()) is .Some(err) {
+        fail err
+    }
+    ensure_dir(remote_state_dir(store, state.remote.clone()))?
+    atomic_write_string(remote_state_path(store, state.remote.clone()), std.json.encode(state))?
+}
+
+// ---------------------------------------------------------------------------
+// Pending merge state
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct MergeConflictRecord {
+    pub path: str,
+    pub kind: str,
+    pub base_blob: str,
+    pub ours_blob: str,
+    pub theirs_blob: str,
+    pub base_present: bool,
+    pub ours_present: bool,
+    pub theirs_present: bool,
+    pub base_executable: bool,
+    pub ours_executable: bool,
+    pub theirs_executable: bool,
+    pub resolved: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeState {
+    pub version: u64,
+    pub pre_merge_head: str,
+    pub target: str,
+    pub base: str,
+    pub conflicts: Vec<MergeConflictRecord>,
+}
+
+pub fn validate_merge_state(state: MergeState) -> Option<Error> {
+    if state.version != STORE_VERSION {
+        return .Some(Error.UnsupportedVersion)
+    }
+    if !bline.snapshot.is_lower_hex(state.pre_merge_head, 64u64) || !bline.snapshot.is_lower_hex(state.target, 64u64) {
+        return .Some(Error.CorruptStore)
+    }
+    if state.base.len() > 0u64 && !bline.snapshot.is_lower_hex(state.base, 64u64) {
+        return .Some(Error.CorruptStore)
+    }
+    let i = 0u64
+    while i < state.conflicts.len() {
+        let c = state.conflicts[i]
+        if !bline.snapshot.is_safe_path(c.path) {
+            return .Some(Error.CorruptStore)
+        }
+        if c.kind.len() == 0u64 || c.kind.len() > 32u64 {
+            return .Some(Error.CorruptStore)
+        }
+        if !blob_field_ok(c.base_blob) || !blob_field_ok(c.ours_blob) || !blob_field_ok(c.theirs_blob) {
+            return .Some(Error.CorruptStore)
+        }
+        let j = i + 1u64
+        while j < state.conflicts.len() {
+            if state.conflicts[i].path == state.conflicts[j].path {
+                return .Some(Error.CorruptStore)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+fn blob_field_ok(blob: str) -> bool {
+    return blob.len() == 0u64 || bline.snapshot.is_lower_hex(blob, 64u64)
+}
+
+pub fn Store.load_merge_state(store: Store) -> Option<MergeState> needs { std.sys.Fs } fails { Error } {
+    let path = Store.merge_path(store)
+    if exists_check(path)? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let state: MergeState = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if validate_merge_state(state.clone()) is .Some(err) {
+        fail err
+    }
+    let canonical = std.json.encode(state.clone())
+    if canonical != text {
+        fail Error.CorruptStore
+    }
+    return .Some(state)
+}
+
+pub fn Store.save_merge_state(store: Store, state: MergeState) needs { std.sys.Fs } fails { Error } {
+    if validate_merge_state(state.clone()) is .Some(err) {
+        fail err
+    }
+    atomic_write_string(Store.merge_path(store), std.json.encode(state))?
+}
+
+pub fn Store.clear_merge_state(store: Store) needs { std.sys.Fs } fails { Error } {
+    remove_if_exists(Store.merge_path(store))?
+}
+
+// ---------------------------------------------------------------------------
+// Disposable scan cache (raw JSON owned by engine; never authoritative)
+// ---------------------------------------------------------------------------
+
+pub fn Store.load_scan_cache_text(store: Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let path = Store.cache_path(store)
+    if exists_check(path)? == false {
+        return .None
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(_e) => return .None,
+    }
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    return match text_res {
+        .Ok(v) => .Some(v),
+        .Err(_e) => .None,
+    }
+}
+
+pub fn Store.save_scan_cache_text(store: Store, text: str) needs { std.sys.Fs } fails { Error } {
+    atomic_write_string(Store.cache_path(store), text)?
+}
+
 pub fn core_ready() -> bool {
-    true
+    return true
 }

@@ -1,0 +1,716 @@
+namespace bline.engine;
+
+// ---------------------------------------------------------------------------
+// Public result types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TokenMeta {
+    pub token: str,
+    pub tag: str,
+}
+
+@derive(Eq, Show)
+pub struct SafeReadResult {
+    pub path: str,
+    pub content: str,
+    pub tokens: Vec<TokenMeta>,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show)
+pub struct SafeWriteResult {
+    pub path: str,
+    pub bytes: u64,
+    pub checkpoint: str,
+    pub tokens_restored: u64,
+    pub changed: bool,
+}
+
+@derive(Eq, Show)
+pub struct SafeDeleteResult {
+    pub path: str,
+    pub deleted: bool,
+    pub bytes: u64,
+    pub checkpoint: str,
+}
+
+@derive(Eq, Show)
+pub struct DiffEntry {
+    pub path: str,
+    pub status: str,
+    pub binary: bool,
+    pub lines: Vec<str>,
+    pub truncated: bool,
+}
+
+@derive(Eq, Show)
+pub struct DiffResult {
+    pub base: Option<str>,
+    pub live: bool,
+    pub entries: Vec<DiffEntry>,
+    pub truncated: bool,
+    pub total_entries: u64,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show)
+pub struct RewindResult {
+    pub target: str,
+    pub dry_run: bool,
+    pub executed: bool,
+    pub head: Option<str>,
+    pub pre_restore: Option<str>,
+    pub rewind: Option<str>,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub unchanged: u64,
+    pub writes: Vec<str>,
+    pub deletes: Vec<str>,
+    pub skipped_symlinks: u64,
+    pub skipped_hardlinks: u64,
+    pub skipped_oversize: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ws_map_mask_error(e: bline.mask.Error) -> Error {
+    if e == bline.mask.Error.UnknownToken {
+        return Error.UnknownToken
+    }
+    if e == bline.mask.Error.InvalidText {
+        return Error.InvalidText
+    }
+    return Error.InvalidArguments
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || haystack.len() < needle.len() {
+        return 0u64
+    }
+    let count = 0u64
+    let i = 0u64
+    let n = haystack.len()
+    let m = needle.len()
+    while i + m <= n {
+        let ok = true
+        let j = 0u64
+        while j < m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            count += 1u64
+            i += m
+        } else {
+            i += 1u64
+        }
+    }
+    return count
+}
+
+priv fn count_restored_tokens(text: str, vault: bline.mask.Vault) -> u64 {
+    let total = 0u64
+    for e in vault.entries {
+        let tok = bline.mask.render_token(e.tag.clone(), e.index)
+        total += count_substr(text.clone(), tok)
+    }
+    return total
+}
+
+priv fn ensure_parent_dirs(store: bline.store.Store, rel: str) needs { std.sys.Fs } fails { Error } {
+    let n = rel.len()
+    let i = 0u64
+    while i < n {
+        if rel.byte(i) == 47u8 {
+            let prefix = rel[0u64..i].clone()
+            let abs = ws_path(store.clone(), prefix)
+            fs_ensure_dir_mode(abs, 493u32)?
+        }
+        i += 1u64
+    }
+}
+
+priv fn cleanup_empty_dirs(store: bline.store.Store, rel: str) needs { std.sys.Fs } fails { Error } {
+    let n = rel.len()
+    let end = 0u64
+    if n == 0u64 {
+        return
+    }
+    let mut_idx = n
+    while mut_idx > 0u64 {
+        if rel.byte(mut_idx - 1u64) == 47u8 {
+            end = mut_idx - 1u64
+            break
+        }
+        mut_idx -= 1u64
+    }
+    let mut_cur = end
+    while mut_cur > 0u64 {
+        let prefix = rel[0u64..mut_cur].clone()
+        let abs = ws_path(store.clone(), prefix.clone())
+        fs_remove_quiet(abs)
+        let next = 0u64
+        let k = mut_cur
+        let mut_found = false
+        let mut_j = 0u64
+        while mut_j < mut_cur {
+            if rel.byte(mut_j) == 47u8 {
+                next = mut_j
+                mut_found = true
+            }
+            mut_j += 1u64
+        }
+        let _ = mut_found
+        let _ = k
+        if next == 0u64 {
+            break
+        }
+        mut_cur = next
+    }
+}
+
+priv fn manifest_equal(a: bline.snapshot.Manifest, b: bline.snapshot.Manifest) -> bool {
+    return a == b
+}
+
+priv fn find_entry(manifest: bline.snapshot.Manifest, path: str) -> Option<bline.snapshot.ManifestEntry> {
+    let i = 0u64
+    while i < manifest.entries.len() {
+        if manifest.entries[i].path == path {
+            return .Some(manifest.entries[i].clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn file_mode_for(executable: bool) -> u32 {
+    if executable {
+        return 493u32
+    }
+    return 420u32
+}
+
+priv fn ensure_restore_point_locked(
+    store: bline.store.Store,
+    actor: str,
+    message: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let head = s_load_head(store.clone())?
+    if head is .Some(hid) {
+        let head_manifest = read_checkpoint_manifest(store.clone(), hid.clone())?
+        let live = scan_workspace(store.clone(), true)?
+        if manifest_equal(live.manifest.clone(), head_manifest) {
+            return hid
+        }
+        let info = create_checkpoint_locked(store, actor, message, bline.snapshot.CheckpointKind.AutoWrite)?
+        return info.id
+    }
+    let info = create_checkpoint_locked(store, actor, message, bline.snapshot.CheckpointKind.Initial)?
+    return info.id
+}
+
+priv fn split_lines_keep(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..i + 1u64].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    return out
+}
+
+priv fn strip_line_end(line: str) -> str {
+    let end = line.len()
+    let e = end
+    if e > 0u64 && line.byte(e - 1u64) == 10u8 {
+        e -= 1u64
+    }
+    if e > 0u64 && line.byte(e - 1u64) == 13u8 {
+        e -= 1u64
+    }
+    return line[0u64..e].clone()
+}
+
+priv fn simple_text_diff(base_text: str, live_text: str, budget: u64) -> SimpleDiff {
+    let a = split_lines_keep(base_text)
+    let b = split_lines_keep(live_text)
+    let mut_prefix = 0u64
+    while mut_prefix < a.len() && mut_prefix < b.len() && a[mut_prefix] == b[mut_prefix] {
+        mut_prefix += 1u64
+    }
+    let mut_suffix = 0u64
+    while mut_suffix + mut_prefix < a.len() && mut_suffix + mut_prefix < b.len() &&
+        a[a.len() - 1u64 - mut_suffix] == b[b.len() - 1u64 - mut_suffix] {
+        mut_suffix += 1u64
+    }
+    let out = Vec.new<str>()
+    let mut_used = 0u64
+    let mut_trunc = false
+    let i2 = mut_prefix
+    while i2 < a.len() - mut_suffix {
+        let clean = strip_line_end(a[i2].clone())
+        let size = 2u64 + clean.len() + 1u64
+        if mut_used + size > budget {
+            mut_trunc = true
+            break
+        }
+        let line = "- ".clone()
+        line.push(clean)
+        out.push(line)
+        mut_used += size
+        i2 += 1u64
+    }
+    if !mut_trunc {
+        let j2 = mut_prefix
+        while j2 < b.len() - mut_suffix {
+            let clean = strip_line_end(b[j2].clone())
+            let size = 2u64 + clean.len() + 1u64
+            if mut_used + size > budget {
+                mut_trunc = true
+                break
+            }
+            let line = "+ ".clone()
+            line.push(clean)
+            out.push(line)
+            mut_used += size
+            j2 += 1u64
+        }
+    }
+    return SimpleDiff { lines: out, bytes: mut_used, truncated: mut_trunc }
+}
+
+@derive(Eq, Show)
+priv struct SimpleDiff {
+    lines: Vec<str>,
+    bytes: u64,
+    truncated: bool,
+}
+
+// ---------------------------------------------------------------------------
+// safe_read_file / safe_write_file / safe_delete_file
+// ---------------------------------------------------------------------------
+
+pub fn safe_read_file(store: bline.store.Store, path: str) -> SafeReadResult needs { std.sys.Fs } fails { Error } {
+    validate_rel(path.clone())?
+    preflight_read_file(store.clone(), path.clone())?
+    let config = s_load_config(store.clone())?
+    let abs = ws_path(store.clone(), path.clone())
+    let st_opt = fs_lstat_opt(abs.clone())
+    let .Some(st) = st_opt else { fail Error.NotFound }
+    if st.kind != .File {
+        fail Error.NotRegularFile
+    }
+    if st.len > config.limits.max_read_bytes {
+        fail Error.TooLarge
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let bytes = fs_read_file(abs)?
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes.clone())
+    let text = match text_res {
+        .Ok(t) => t,
+        .Err(_e) => fail Error.InvalidText,
+    }
+    let vault = s_load_vault(store.clone())?
+    let masked = bline.mask.mask_text(text.clone(), vault.clone())
+    if masked.changed {
+        s_save_vault(store.clone(), masked.vault.clone())?
+    }
+    let tokens = Vec.new<TokenMeta>()
+    for b in masked.bindings.clone() {
+        tokens.push(TokenMeta { token: b.token.clone(), tag: b.tag.clone() })
+    }
+    return SafeReadResult {
+        path: path.clone(),
+        content: masked.masked.clone(),
+        tokens: tokens,
+        bytes: bytes.len(),
+    }
+}
+
+pub fn safe_write_file(
+    store: bline.store.Store,
+    path: str,
+    masked_content: str,
+) -> SafeWriteResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_rel(path.clone())?
+    preflight_path(store.clone(), path.clone())?
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let vault = s_load_vault(store.clone())?
+    let restored_res = try {
+        let r = bline.mask.restore_text(masked_content.clone(), vault.clone())?
+        r.clone()
+    }
+    let restored = match restored_res {
+        .Ok(v) => v,
+        .Err(e) => fail ws_map_mask_error(e),
+    }
+    let tokens_restored = count_restored_tokens(masked_content.clone(), vault.clone())
+    let restore_id = ensure_restore_point_locked(store.clone(), "agent:safe_write_file".clone(), "pre-write safety".clone())?
+    let abs = ws_path(store.clone(), path.clone())
+    ensure_parent_dirs(store.clone(), path.clone())?
+    let mut_exec = false
+    let st_opt = fs_lstat_opt(abs.clone())
+    if st_opt is .Some(st) {
+        if st.kind == .Symlink {
+            fail Error.PathUnsafe
+        }
+        if st.kind == .File {
+            if (st.mode & 73u16) != 0u16 {
+                mut_exec = true
+            }
+        } else {
+            fail Error.PathUnsafe
+        }
+    }
+    let body: [u8] = restored.clone()
+    let mode = if mut_exec { 493u32 } else { 420u32 }
+    atomic_write_mode(abs, body, mode)?
+    return SafeWriteResult {
+        path: path.clone(),
+        bytes: restored.len(),
+        checkpoint: restore_id,
+        tokens_restored: tokens_restored,
+        changed: true,
+    }
+}
+
+pub fn safe_delete_file(
+    store: bline.store.Store,
+    path: str,
+) -> SafeDeleteResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_rel(path.clone())?
+    preflight_path(store.clone(), path.clone())?
+    let abs = ws_path(store.clone(), path.clone())
+    let st_opt = fs_lstat_opt(abs.clone())
+    let .Some(st) = st_opt else { fail Error.NotFound }
+    if st.kind != .File {
+        fail Error.PathUnsafe
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let restore_id = ensure_restore_point_locked(store.clone(), "agent:safe_delete_file".clone(), "pre-delete safety".clone())?
+    fs_remove_file(abs)?
+    cleanup_empty_dirs(store.clone(), path.clone())?
+    return SafeDeleteResult {
+        path: path.clone(),
+        deleted: true,
+        bytes: st.len,
+        checkpoint: restore_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Masked bounded diff (head or given checkpoint vs live workspace)
+// ---------------------------------------------------------------------------
+
+pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) -> DiffResult needs { std.sys.Fs } fails { Error } {
+    let config = s_load_config(store.clone())?
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let mut_vault = s_load_vault(store.clone())?
+    let head = s_load_head(store.clone())?
+    let mut_base_label: Option<str> = .None
+    let mut_base_manifest = bline.snapshot.Manifest.empty()
+    if base_checkpoint is .Some(bid) {
+        let _sc = require_trusted_checkpoint(store.clone(), bid.clone())?
+        mut_base_manifest = read_checkpoint_manifest(store.clone(), bid.clone())?
+        mut_base_label = .Some(bid.clone())
+    } else if head is .Some(hid) {
+        mut_base_manifest = read_checkpoint_manifest(store.clone(), hid.clone())?
+        mut_base_label = .Some(hid.clone())
+    }
+    let live = scan_workspace(store.clone(), true)?
+    let plan = bline.snapshot.diff_manifests(mut_base_manifest.clone(), live.manifest.clone())
+    let mut_entries = Vec.new<DiffEntry>()
+    let mut_total = plan.added.len() + plan.modified.len() + plan.deleted.len()
+    let mut_budget = config.limits.max_diff_bytes
+    let mut_used = 0u64
+    let mut_truncated = false
+    let mut_trunc_flag = [false]
+    let mut_used_box = [0u64]
+    let _ = mut_used_box
+
+    // Added entries.
+    for e in plan.added.clone() {
+        let abs = ws_path(store.clone(), e.path.clone())
+        let live_bytes = fs_read_file(abs)?
+        let mut_lines = Vec.new<str>()
+        let mut_binary = false
+        let mut_entry_trunc = false
+        if !bline.sync.is_mergeable_text(live_bytes.clone(), bline.sync.Limits.default()) {
+            mut_binary = true
+        } else {
+            let lr: Result<str, std.Malformed> = try std.bytes.to_str(live_bytes.clone())
+            let live_text = match lr { .Ok(t) => t, .Err(_e) => "".clone() }
+            let masked_live = bline.mask.mask_text(live_text.clone(), mut_vault.clone())
+            mut_vault = masked_live.vault.clone()
+            let remaining = if mut_budget > mut_used { mut_budget - mut_used } else { 0u64 }
+            let d = simple_text_diff("".clone(), masked_live.masked.clone(), remaining)
+            for line in d.lines {
+                mut_lines.push(line.clone())
+            }
+            mut_entry_trunc = d.truncated
+            mut_used += d.bytes
+            if mut_entry_trunc { mut_truncated = true }
+        }
+        if mut_used >= mut_budget && !mut_binary && !mut_lines.is_empty() {
+            mut_truncated = true
+        }
+        mut_entries.push(DiffEntry {
+            path: e.path.clone(),
+            status: "added".clone(),
+            binary: mut_binary,
+            lines: mut_lines,
+            truncated: mut_entry_trunc,
+        })
+    }
+    // Modified entries.
+    for e in plan.modified.clone() {
+        let base_entry_opt = find_entry(mut_base_manifest.clone(), e.path.clone())
+        let .Some(be) = base_entry_opt else { continue }
+        let base_bytes = s_read_object(store.clone(), be.blob.clone())?
+        let live_bytes = fs_read_file(ws_path(store.clone(), e.path.clone()))?
+        let mut_lines = Vec.new<str>()
+        let mut_binary = false
+        let mut_entry_trunc = false
+        if !bline.sync.is_mergeable_text(base_bytes.clone(), bline.sync.Limits.default()) ||
+            !bline.sync.is_mergeable_text(live_bytes.clone(), bline.sync.Limits.default()) {
+            mut_binary = true
+        } else {
+            let br: Result<str, std.Malformed> = try std.bytes.to_str(base_bytes.clone())
+            let lr: Result<str, std.Malformed> = try std.bytes.to_str(live_bytes.clone())
+            let base_text = match br { .Ok(t) => t, .Err(_e) => "".clone() }
+            let live_text = match lr { .Ok(t) => t, .Err(_e) => "".clone() }
+            let mb = bline.mask.mask_text(base_text.clone(), mut_vault.clone())
+            mut_vault = mb.vault.clone()
+            let ml = bline.mask.mask_text(live_text.clone(), mut_vault.clone())
+            mut_vault = ml.vault.clone()
+            let remaining = if mut_budget > mut_used { mut_budget - mut_used } else { 0u64 }
+            let d = simple_text_diff(mb.masked.clone(), ml.masked.clone(), remaining)
+            for line in d.lines {
+                mut_lines.push(line.clone())
+            }
+            mut_entry_trunc = d.truncated
+            mut_used += d.bytes
+            if mut_entry_trunc { mut_truncated = true }
+        }
+        mut_entries.push(DiffEntry {
+            path: e.path.clone(),
+            status: "modified".clone(),
+            binary: mut_binary,
+            lines: mut_lines,
+            truncated: mut_entry_trunc,
+        })
+    }
+    // Deleted entries.
+    for e in plan.deleted.clone() {
+        let base_bytes = s_read_object(store.clone(), e.blob.clone())?
+        let mut_lines = Vec.new<str>()
+        let mut_binary = false
+        let mut_entry_trunc = false
+        if !bline.sync.is_mergeable_text(base_bytes.clone(), bline.sync.Limits.default()) {
+            mut_binary = true
+        } else {
+            let br: Result<str, std.Malformed> = try std.bytes.to_str(base_bytes.clone())
+            let base_text = match br { .Ok(t) => t, .Err(_e) => "".clone() }
+            let mb = bline.mask.mask_text(base_text.clone(), mut_vault.clone())
+            mut_vault = mb.vault.clone()
+            let remaining = if mut_budget > mut_used { mut_budget - mut_used } else { 0u64 }
+            let d = simple_text_diff(mb.masked.clone(), "".clone(), remaining)
+            for line in d.lines {
+                mut_lines.push(line.clone())
+            }
+            mut_entry_trunc = d.truncated
+            mut_used += d.bytes
+            if mut_entry_trunc { mut_truncated = true }
+        }
+        mut_entries.push(DiffEntry {
+            path: e.path.clone(),
+            status: "deleted".clone(),
+            binary: mut_binary,
+            lines: mut_lines,
+            truncated: mut_entry_trunc,
+        })
+    }
+    s_save_vault(store.clone(), mut_vault)?
+    let _ = mut_trunc_flag
+    return DiffResult {
+        base: mut_base_label,
+        live: true,
+        entries: mut_entries,
+        truncated: mut_truncated,
+        total_entries: mut_total,
+        bytes: mut_used,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rewind
+// ---------------------------------------------------------------------------
+
+priv fn preflight_rewind(store: bline.store.Store, plan: bline.snapshot.DiffPlan) needs { std.sys.Fs } fails { Error } {
+    for e in plan.added.clone() {
+        validate_rel(e.path.clone())?
+        preflight_path(store.clone(), e.path.clone())?
+    }
+    for e in plan.modified.clone() {
+        validate_rel(e.path.clone())?
+        preflight_path(store.clone(), e.path.clone())?
+        let abs = ws_path(store.clone(), e.path.clone())
+        let st_opt = fs_lstat_opt(abs)
+        if st_opt is .Some(st) {
+            if st.kind != .File {
+                fail Error.PathUnsafe
+            }
+        }
+    }
+    for e in plan.deleted.clone() {
+        validate_rel(e.path.clone())?
+        let abs = ws_path(store.clone(), e.path.clone())
+        let st_opt = fs_lstat_opt(abs)
+        if st_opt is .None {
+            fail Error.PathUnsafe
+        }
+        if st_opt is .Some(st) {
+            if st.kind != .File {
+                fail Error.PathUnsafe
+            }
+        }
+    }
+}
+
+pub fn rewind(
+    store: bline.store.Store,
+    target_id: str,
+    dry_run: bool,
+    confirm: bool,
+) -> RewindResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    if !dry_run && !confirm {
+        fail Error.InvalidArguments
+    }
+    let _target_sc = require_trusted_checkpoint(store.clone(), target_id.clone())?
+    let target_manifest = read_checkpoint_manifest(store.clone(), target_id.clone())?
+    let live = scan_workspace(store.clone(), true)?
+    if manifest_equal(live.manifest.clone(), target_manifest.clone()) {
+        fail Error.AlreadyAtTarget
+    }
+    let plan = bline.snapshot.diff_manifests(live.manifest.clone(), target_manifest.clone())
+    let mut_writes = Vec.new<str>()
+    for e in plan.added.clone() {
+        mut_writes.push(e.path.clone())
+    }
+    for e in plan.modified.clone() {
+        mut_writes.push(e.path.clone())
+    }
+    let mut_deletes = Vec.new<str>()
+    for e in plan.deleted.clone() {
+        mut_deletes.push(e.path.clone())
+    }
+    preflight_rewind(store.clone(), plan.clone())?
+    let head_before = s_load_head(store.clone())?
+    if dry_run {
+        return RewindResult {
+            target: target_id.clone(),
+            dry_run: true,
+            executed: false,
+            head: head_before,
+            pre_restore: .None,
+            rewind: .None,
+            added: plan.added.len(),
+            modified: plan.modified.len(),
+            deleted: plan.deleted.len(),
+            unchanged: plan.unchanged,
+            writes: mut_writes,
+            deletes: mut_deletes,
+            skipped_symlinks: live.skipped_symlinks,
+            skipped_hardlinks: live.skipped_hardlinks,
+            skipped_oversize: live.skipped_oversize,
+        }
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    let pre_info = create_checkpoint_locked(
+        store.clone(),
+        "agent:rewind".clone(),
+        "pre-rewind safety".clone(),
+        bline.snapshot.CheckpointKind.PreRestore,
+    )?
+    // Apply target files.
+    for e in plan.added.clone() {
+        let bytes = s_read_object(store.clone(), e.blob.clone())?
+        ensure_parent_dirs(store.clone(), e.path.clone())?
+        atomic_write_mode(ws_path(store.clone(), e.path.clone()), bytes, file_mode_for(e.executable))?
+    }
+    for e in plan.modified.clone() {
+        let bytes = s_read_object(store.clone(), e.blob.clone())?
+        ensure_parent_dirs(store.clone(), e.path.clone())?
+        atomic_write_mode(ws_path(store.clone(), e.path.clone()), bytes, file_mode_for(e.executable))?
+    }
+    for e in plan.deleted.clone() {
+        let abs = ws_path(store.clone(), e.path.clone())
+        if fs_exists(abs.clone())? {
+            fs_remove_file(abs)?
+        }
+        cleanup_empty_dirs(store.clone(), e.path.clone())?
+    }
+    let identity = s_load_identity(store.clone())?
+    let now = clock_now_ms()
+    let msg = "rewind to ".clone()
+    msg.push(target_id.clone())
+    let sc = commit_checkpoint_record(
+        store.clone(),
+        identity,
+        "agent:rewind".clone(),
+        msg,
+        bline.snapshot.CheckpointKind.Rewind,
+        [pre_info.id.clone()],
+        target_manifest,
+        now,
+    )?
+    let rew_id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
+    if rew_id_opt.len() == 0u64 {
+        fail Error.CorruptStore
+    }
+    let rew_id = rew_id_opt
+    return RewindResult {
+        target: target_id.clone(),
+        dry_run: false,
+        executed: true,
+        head: .Some(rew_id.clone()),
+        pre_restore: .Some(pre_info.id),
+        rewind: .Some(rew_id),
+        added: plan.added.len(),
+        modified: plan.modified.len(),
+        deleted: plan.deleted.len(),
+        unchanged: plan.unchanged,
+        writes: mut_writes,
+        deletes: mut_deletes,
+        skipped_symlinks: live.skipped_symlinks,
+        skipped_hardlinks: live.skipped_hardlinks,
+        skipped_oversize: live.skipped_oversize,
+    }
+}

@@ -1,6 +1,1210 @@
-namespace bline.engine
+namespace bline.engine;
 
-/// CP0 skeleton marker; replaced by the workspace engine in CP4.
+// ---------------------------------------------------------------------------
+// Errors and result types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    AlreadyInitialized,
+    NotInitialized,
+    InvalidArguments,
+    InvalidPath,
+    ReservedPath,
+    PathUnsafe,
+    NotFound,
+    NotRegularFile,
+    TooLarge,
+    LimitExceeded,
+    MessageTooLong,
+    UnknownToken,
+    InvalidText,
+    BadEnvelope,
+    WrongRecipient,
+    DecryptFailed,
+    MergeInProgress,
+    NoPendingMerge,
+    NotConflicted,
+    AlreadyAtTarget,
+    UpToDate,
+    AmbiguousPeerTip,
+    AmbiguousMergeBase,
+    Busy,
+    InvalidSignature,
+    UntrustedAuthor,
+    RevokedAuthor,
+    UntrustedSender,
+    UntrustedRecipient,
+    RevokedRecipient,
+    RemoteNotFound,
+    InvalidRemote,
+    InvalidTrust,
+    InvalidIdentity,
+    InvalidRecord,
+    MissingObject,
+    MissingCheckpoint,
+    CorruptObject,
+    CorruptStore,
+    IoFailure,
+    UnsupportedVersion,
+    AlreadyExists,
+    NoPendingChange,
+    NotGitWorkspace,
+}
+
+priv fn map_store_error(e: bline.store.Error) -> Error {
+    if e == bline.store.Error.AlreadyInitialized {
+        return Error.AlreadyInitialized
+    }
+    if e == bline.store.Error.NotInitialized {
+        return Error.NotInitialized
+    }
+    if e == bline.store.Error.UnsupportedVersion {
+        return Error.UnsupportedVersion
+    }
+    if e == bline.store.Error.InvalidConfig {
+        return Error.InvalidArguments
+    }
+    if e == bline.store.Error.Busy {
+        return Error.Busy
+    }
+    if e == bline.store.Error.MissingObject {
+        return Error.MissingObject
+    }
+    if e == bline.store.Error.CorruptStore {
+        return Error.CorruptStore
+    }
+    if e == bline.store.Error.InvalidArgument {
+        return Error.InvalidArguments
+    }
+    if e == bline.store.Error.InvalidRecord {
+        return Error.InvalidRecord
+    }
+    return Error.IoFailure
+}
+
+priv fn map_snapshot_error(e: bline.snapshot.Error) -> Error {
+    if e == bline.snapshot.Error.UnsupportedVersion {
+        return Error.UnsupportedVersion
+    }
+    if e == bline.snapshot.Error.InvalidPath {
+        return Error.InvalidPath
+    }
+    if e == bline.snapshot.Error.ReservedPath {
+        return Error.ReservedPath
+    }
+    if e == bline.snapshot.Error.MessageTooLong {
+        return Error.MessageTooLong
+    }
+    return Error.InvalidRecord
+}
+
+priv fn map_identity_error(e: bline.identity.Error) -> Error {
+    if e == bline.identity.Error.InvalidSignature {
+        return Error.InvalidSignature
+    }
+    if e == bline.identity.Error.InvalidAuthor {
+        return Error.InvalidSignature
+    }
+    if e == bline.identity.Error.InvalidTrust {
+        return Error.InvalidTrust
+    }
+    if e == bline.identity.Error.InvalidRecord {
+        return Error.InvalidRecord
+    }
+    if e == bline.identity.Error.InvalidRecipient {
+        return Error.InvalidArguments
+    }
+    return Error.InvalidSignature
+}
+
+pub fn map_sync_error(e: bline.sync.Error) -> Error {
+    if e == bline.sync.Error.BadEnvelope {
+        return Error.BadEnvelope
+    }
+    if e == bline.sync.Error.WrongRecipient {
+        return Error.WrongRecipient
+    }
+    if e == bline.sync.Error.DecryptFailed {
+        return Error.DecryptFailed
+    }
+    if e == bline.sync.Error.LimitExceeded {
+        return Error.LimitExceeded
+    }
+    if e == bline.sync.Error.InvalidSignature {
+        return Error.InvalidSignature
+    }
+    if e == bline.sync.Error.UntrustedSender {
+        return Error.UntrustedSender
+    }
+    if e == bline.sync.Error.UntrustedAuthor {
+        return Error.UntrustedAuthor
+    }
+    if e == bline.sync.Error.RevokedAuthor {
+        return Error.RevokedAuthor
+    }
+    if e == bline.sync.Error.MissingObject {
+        return Error.MissingObject
+    }
+    if e == bline.sync.Error.CorruptObject {
+        return Error.CorruptObject
+    }
+    if e == bline.sync.Error.AmbiguousPeerTip {
+        return Error.AmbiguousPeerTip
+    }
+    if e == bline.sync.Error.AmbiguousMergeBase {
+        return Error.AmbiguousMergeBase
+    }
+    if e == bline.sync.Error.WrapFailed {
+        return Error.IoFailure
+    }
+    if e == bline.sync.Error.InvalidInput {
+        return Error.InvalidArguments
+    }
+    if e == bline.sync.Error.TextTooComplex {
+        return Error.LimitExceeded
+    }
+    return Error.IoFailure
+}
+
+priv fn map_mask_error(e: bline.mask.Error) -> Error {
+    if e == bline.mask.Error.UnknownToken {
+        return Error.UnknownToken
+    }
+    if e == bline.mask.Error.InvalidText {
+        return Error.InvalidText
+    }
+    if e == bline.mask.Error.ValueTooLong {
+        return Error.LimitExceeded
+    }
+    return Error.InvalidArguments
+}
+
+// ---------------------------------------------------------------------------
+// Core result structs
+// ---------------------------------------------------------------------------
+
+pub struct BlobBytes {
+    pub id: str,
+    pub bytes: Vec<u8>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanCacheEntry {
+    pub blob: str,
+    pub ctime_ns: i64,
+    pub executable: bool,
+    pub mtime_ns: i64,
+    pub path: str,
+    pub size: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanCacheFile {
+    pub entries: Vec<ScanCacheEntry>,
+    pub version: u64,
+}
+
+pub struct ScanResult {
+    pub manifest: bline.snapshot.Manifest,
+    pub blobs: Vec<BlobBytes>,
+    pub cache_entries: Vec<ScanCacheEntry>,
+    pub files: u64,
+    pub total_bytes: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_hardlinks: u64,
+    pub skipped_oversize: u64,
+}
+
+@derive(Eq, Show)
+pub struct CheckpointInfo {
+    pub id: str,
+    pub manifest: str,
+    pub parents: Vec<str>,
+    pub kind: str,
+    pub actor: str,
+    pub message: str,
+    pub created_at_ms: u64,
+    pub files: u64,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_hardlinks: u64,
+    pub skipped_oversize: u64,
+}
+
+@derive(Eq, Show)
+pub struct StatusResult {
+    pub head: Option<str>,
+    pub clean: bool,
+    pub added: Vec<str>,
+    pub modified: Vec<str>,
+    pub deleted: Vec<str>,
+    pub files: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_hardlinks: u64,
+    pub skipped_oversize: u64,
+    pub merge_pending: bool,
+    pub local_key_id: str,
+}
+
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub id: str,
+    pub parents: Vec<str>,
+    pub kind: str,
+    pub actor: str,
+    pub message: str,
+    pub created_at_ms: u64,
+    pub manifest: str,
+    pub files: u64,
+    pub trust: str,
+}
+
+@derive(Eq, Show)
+pub struct LogResult {
+    pub head: Option<str>,
+    pub entries: Vec<LogEntry>,
+    pub total: u64,
+    pub truncated: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Store/FS error wrappers
+// ---------------------------------------------------------------------------
+
+pub fn s_load_config(store: bline.store.Store) -> bline.store.Config needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_config(store)?
+    }
+    return match res {
+        .Ok(c) => c,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_identity(store: bline.store.Store) -> bline.identity.IdentityRecord needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_identity(store)?
+    }
+    return match res {
+        .Ok(id) => id,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_trust(store: bline.store.Store) -> bline.identity.TrustStore needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_trust(store)?
+    }
+    return match res {
+        .Ok(t) => t,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_read_object(store: bline.store.Store, id: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.read_object(store, id)?
+    }
+    return match res {
+        .Ok(b) => b,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_write_object(store: bline.store.Store, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.write_object(store.clone(), id, bytes)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_has_object(store: bline.store.Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.has_object(store, id)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_write_manifest(store: bline.store.Store, manifest: bline.snapshot.Manifest) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.write_manifest(store.clone(), manifest)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_read_manifest(store: bline.store.Store, id: str) -> bline.snapshot.Manifest needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.read_manifest(store, id)?
+    }
+    return match res {
+        .Ok(m) => m,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_write_checkpoint(store: bline.store.Store, sc: bline.snapshot.SignedCheckpoint) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.write_checkpoint(store.clone(), sc)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_read_checkpoint(store: bline.store.Store, id: str) -> bline.snapshot.SignedCheckpoint needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.read_checkpoint(store, id)?
+    }
+    return match res {
+        .Ok(sc) => sc,
+        .Err(e) => {
+            if e == bline.store.Error.MissingObject {
+                fail Error.MissingCheckpoint
+            }
+            fail map_store_error(e)
+        },
+    }
+}
+
+pub fn s_list_checkpoint_ids(store: bline.store.Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.list_checkpoint_ids(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_head(store: bline.store.Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_head(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_set_head(store: bline.store.Store, id: str) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.set_head(store, id)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_vault(store: bline.store.Store) -> bline.mask.Vault needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_vault(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_vault(store: bline.store.Store, vault: bline.mask.Vault) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_vault(store, vault)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_merge_state(store: bline.store.Store) -> Option<bline.store.MergeState> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_merge_state(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_merge_state(store: bline.store.Store, state: bline.store.MergeState) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_merge_state(store, state)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_clear_merge_state(store: bline.store.Store) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.clear_merge_state(store)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_scan_cache_text(store: bline.store.Store, text: str) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_scan_cache_text(store, text)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_scan_cache_text(store: bline.store.Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_scan_cache_text(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_remotes(store: bline.store.Store) -> Vec<bline.store.RemoteConfig> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_remotes(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_find_remote(store: bline.store.Store, name: str) -> Option<bline.store.RemoteConfig> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.find_remote(store, name)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_remote_state(store: bline.store.Store, remote: str) -> bline.store.RemoteState needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_remote_state(store, remote)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_remote_state(store: bline.store.Store, state: bline.store.RemoteState) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_remote_state(store, state)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level FS helpers
+// ---------------------------------------------------------------------------
+
+pub fn fs_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    return match res {
+        .Ok(st) => .Some(st),
+        .Err(_e) => .None,
+    }
+}
+
+pub fn fs_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    return match res {
+        .Ok(b) => b,
+        .Err(_e) => fail Error.IoFailure,
+    }
+}
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.exists_check(path)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn fs_ensure_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.ensure_dir(path)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn fs_ensure_dir_mode(path: str, mode: u32) needs { std.sys.Fs } fails { Error } {
+    let ex_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    let present = match ex_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.IoFailure,
+    }
+    if present {
+        return
+    }
+    let cr_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, mode)
+    match cr_res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.IoFailure,
+    }
+}
+
+pub fn fs_remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.IoFailure,
+    }
+}
+
+pub fn fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match res {
+        .Ok(_) => (),
+        .Err(_e) => (),
+    }
+}
+
+pub fn fs_remove_tree(path: str) needs { std.sys.Fs } fails { Error } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+    match res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.IoFailure,
+    }
+}
+
+pub fn fs_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries = match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.IoFailure,
+    }
+    let names = Vec.new<str>()
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    return names
+}
+
+pub fn atomic_write_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Error } {
+    let create_res: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, mode)
+    let af: std.sys.AtomicFile = match create_res {
+        .Ok(f) => f,
+        .Err(_e) => fail Error.IoFailure,
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(af, bytes)
+    match write_res {
+        .Ok(_) => (),
+        .Err(_e) => {
+            std.sys.AtomicFile.abort(move af)
+            fail Error.IoFailure
+        },
+    }
+    let commit_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)
+    match commit_res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.IoFailure,
+    }
+}
+
+pub fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    return ns.to_u64() / 1_000_000u64
+}
+
+pub fn s_acquire_lock(store: bline.store.Store) -> bline.store.StoreLock needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        let l = bline.store.Store.acquire_lock(store)?
+        l
+    }
+    match res {
+        .Ok(l) => l,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let inner = try {
+        let b = std.sys.Random.bytes(n)?
+        b.clone()
+    }
+    let bytes = match inner {
+        .Ok(b) => b,
+        .Err(_e) => fail Error.IoFailure,
+    }
+    if bytes.len() != n {
+        fail Error.IoFailure
+    }
+    let view = bytes.view_of()
+    let out = Vec.with_capacity<u8>(view.len())
+    let i = 0u64
+    while i < view.len() {
+        out.push(view[i])
+        i += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Path sandbox
+// ---------------------------------------------------------------------------
+
+pub fn validate_rel(path: str) fails { Error } {
+    let pe = bline.snapshot.check_path(path)
+    if pe is .Some(e) {
+        if e == bline.snapshot.PathError.Reserved {
+            fail Error.ReservedPath
+        }
+        fail Error.InvalidPath
+    }
+}
+
+pub fn ws_path(store: bline.store.Store, rel: str) -> str {
+    return std.path.join(store.workspace.clone(), rel.clone())
+}
+
+pub fn join_rel(base: str, name: str) -> str {
+    if base.len() == 0u64 {
+        return name.clone()
+    }
+    let out = base.clone()
+    out.push("/")
+    out.push(name)
+    return out
+}
+
+// Rejects symlink components and non-directory intermediate components.
+pub fn preflight_path(store: bline.store.Store, rel: str) needs { std.sys.Fs } fails { Error } {
+    validate_rel(rel)?
+    let n = rel.len()
+    let i = 0u64
+    while i < n {
+        if rel.byte(i) == 47u8 {
+            let prefix = rel[0u64..i].clone()
+            let abs = ws_path(store.clone(), prefix)
+            let st_opt = fs_lstat_opt(abs)
+            if st_opt is .Some(st) {
+                if st.kind == .Symlink {
+                    fail Error.PathUnsafe
+                }
+                if st.kind != .Dir {
+                    fail Error.PathUnsafe
+                }
+            }
+        }
+        i += 1u64
+    }
+    let full = ws_path(store, rel)
+    let final_opt = fs_lstat_opt(full)
+    if final_opt is .Some(fst) {
+        if fst.kind == .Symlink {
+            fail Error.PathUnsafe
+        }
+    }
+}
+
+pub fn preflight_read_file(store: bline.store.Store, rel: str) needs { std.sys.Fs } fails { Error } {
+    preflight_path(store.clone(), rel.clone())?
+    let abs = ws_path(store, rel)
+    let st_opt = fs_lstat_opt(abs)
+    let .Some(st) = st_opt else { fail Error.NotFound }
+    if st.kind == .Symlink {
+        fail Error.PathUnsafe
+    }
+    if st.kind != .File {
+        fail Error.NotRegularFile
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace scan with incremental cache
+// ---------------------------------------------------------------------------
+
+struct WalkFrame {
+    dir_rel: str,
+    matcher: bline.snapshot.IgnoreMatcher,
+}
+
+priv fn load_scan_cache(store: bline.store.Store) -> Map<str, ScanCacheEntry> needs { std.sys.Fs } {
+    let map = Map.new<str, ScanCacheEntry>()
+    let text_opt = s_load_scan_cache_text(store) ?? .None
+    let .Some(text) = text_opt else { return map }
+    let decoded_res = try {
+        let v: ScanCacheFile = std.json.decode(text)?
+        v.clone()
+    }
+    let file = match decoded_res {
+        .Ok(f) => f,
+        .Err(_e) => return map,
+    }
+    if file.version != 1u64 {
+        return map
+    }
+    for e in file.entries {
+        map.insert(e.path.clone(), e.clone())
+    }
+    return map
+}
+
+priv fn load_dir_gitignore(store: bline.store.Store, base_rel: str, matcher: bline.snapshot.IgnoreMatcher) -> bline.snapshot.IgnoreMatcher needs { std.sys.Fs } {
+    let gi_rel = join_rel(base_rel.clone(), ".gitignore".clone())
+    let gi_abs = ws_path(store, gi_rel)
+    let st_opt = fs_lstat_opt(gi_abs.clone())
+    let .Some(st) = st_opt else { return matcher.clone() }
+    if st.kind != .File {
+        return matcher.clone()
+    }
+    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(gi_abs)
+    let bytes = match res {
+        .Ok(b) => b,
+        .Err(_e) => return matcher.clone(),
+    }
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    let text = match text_res {
+        .Ok(t) => t,
+        .Err(_e) => return matcher.clone(),
+    }
+    return bline.snapshot.IgnoreMatcher.add_gitignore(matcher, base_rel, text)
+}
+
+pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult needs { std.sys.Fs } fails { Error } {
+    let config = s_load_config(store.clone())?
+    let limits = config.limits.clone()
+    let cache = load_scan_cache(store.clone())
+    let entries = Vec.new<bline.snapshot.ManifestEntry>()
+    let blobs = Vec.new<BlobBytes>()
+    let cache_out = Vec.new<ScanCacheEntry>()
+    let mut_files = 0u64
+    let mut_total = 0u64
+    let mut_skip_symlinks = 0u64
+    let mut_skip_hardlinks = 0u64
+    let mut_skip_oversize = 0u64
+    let root_matcher = bline.snapshot.IgnoreMatcher.new(config.ignore_globs.clone())
+    let effective_root_matcher = load_dir_gitignore(store.clone(), "".clone(), root_matcher)
+    let frames = Vec.new<WalkFrame>()
+    frames.push(WalkFrame { dir_rel: "".clone(), matcher: effective_root_matcher })
+    while frames.len() > 0u64 {
+        let top = frames.len() - 1u64
+        let frame = frames[top].clone()
+        let _dropped = frames.pop() ?? frame.clone()
+        let dir_abs = if frame.dir_rel.len() == 0u64 { store.workspace.clone() } else { ws_path(store.clone(), frame.dir_rel.clone()) }
+        let names = fs_list_names(dir_abs)?
+        for name in names {
+            if name == ".bline" || name == ".git" {
+                continue
+            }
+            let rel = join_rel(frame.dir_rel.clone(), name.clone())
+            let abs = ws_path(store.clone(), rel.clone())
+            let st_opt = fs_lstat_opt(abs.clone())
+            let .Some(st) = st_opt else { continue }
+            if st.kind == .Dir {
+                if bline.snapshot.is_hard_excluded(rel.clone()) || frame.matcher.is_ignored(rel.clone(), true) {
+                    continue
+                }
+                let with_gi = load_dir_gitignore(store.clone(), rel.clone(), frame.matcher.clone())
+                frames.push(WalkFrame { dir_rel: rel, matcher: with_gi })
+            } else if st.kind == .Symlink {
+                mut_skip_symlinks += 1u64
+            } else if st.kind != .File {
+                continue
+            } else {
+                if bline.snapshot.is_hard_excluded(rel.clone()) || frame.matcher.is_ignored(rel.clone(), false) {
+                    continue
+                }
+                if st.nlink > 1u64 {
+                    mut_skip_hardlinks += 1u64
+                    continue
+                }
+                let exec = (st.mode & 73u16) != 0u16
+                let size = st.len
+                if size > limits.max_file_bytes {
+                    mut_skip_oversize += 1u64
+                    continue
+                }
+                mut_files += 1u64
+                mut_total += size
+                if mut_files > limits.max_files || mut_total > limits.max_total_bytes {
+                    fail Error.LimitExceeded
+                }
+                let mut_blob = ""
+                let mut_reused = false
+                if use_cache && st.changed.ns > 0i64 {
+                    let cached = cache.lookup(rel.clone())
+                    if cached is .Some(c) {
+                        if c.size == size && c.executable == exec &&
+                            c.mtime_ns == st.modified.ns && c.ctime_ns == st.changed.ns &&
+                            bline.snapshot.is_lower_hex(c.blob.clone(), 64u64) {
+                            if s_has_object(store.clone(), c.blob.clone())? {
+                                mut_blob = c.blob.clone()
+                                mut_reused = true
+                            }
+                        }
+                    }
+                }
+                if !mut_reused {
+                    let bytes = fs_read_file(abs)?
+                    if bytes.len() > limits.max_file_bytes {
+                        fail Error.LimitExceeded
+                    }
+                    mut_blob = bline.snapshot.blob_id(bytes)
+                    let mut_known = false
+                    for b in blobs.clone() {
+                        if b.id == mut_blob {
+                            mut_known = true
+                        }
+                    }
+                    if !mut_known {
+                        blobs.push(BlobBytes { id: mut_blob.clone(), bytes: bytes.clone() })
+                    }
+                }
+                entries.push(bline.snapshot.ManifestEntry {
+                    path: rel.clone(),
+                    blob: mut_blob.clone(),
+                    size: size,
+                    executable: exec,
+                })
+                cache_out.push(ScanCacheEntry {
+                    blob: mut_blob.clone(),
+                    ctime_ns: st.changed.ns,
+                    executable: exec,
+                    mtime_ns: st.modified.ns,
+                    path: rel.clone(),
+                    size: size,
+                })
+            }
+        }
+    }
+    let manifest = bline.snapshot.make_manifest(entries)
+    return ScanResult {
+        manifest: manifest,
+        blobs: blobs,
+        cache_entries: cache_out,
+        files: mut_files,
+        total_bytes: mut_total,
+        skipped_symlinks: mut_skip_symlinks,
+        skipped_hardlinks: mut_skip_hardlinks,
+        skipped_oversize: mut_skip_oversize,
+    }
+}
+
+priv fn save_scan_cache(store: bline.store.Store, scan: ScanResult) needs { std.sys.Fs } fails { Error } {
+    let file = ScanCacheFile { version: 1u64, entries: scan.cache_entries.clone() }
+    let text = std.json.encode(file)
+    s_save_scan_cache_text(store, text)?
+}
+
+// ---------------------------------------------------------------------------
+// Author verification and trust classification
+// ---------------------------------------------------------------------------
+
+pub fn checkpoint_trust(store: bline.store.Store, sc: bline.snapshot.SignedCheckpoint) -> str needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.verify_checkpoint(sc.clone()) {
+        return "invalid".clone()
+    }
+    let local = s_load_identity(store.clone())?
+    if sc.payload.author.key_id == local.public.key_id {
+        return "local".clone()
+    }
+    let trust = s_load_trust(store)?
+    let found = bline.identity.trust_lookup(trust.clone(), sc.payload.author.key_id.clone())
+    let .Some(anchor) = found else { return "untrusted".clone() }
+    if anchor.status == bline.identity.TrustStatus.Revoked {
+        return "revoked".clone()
+    }
+    let v = bline.identity.validate_trust_anchor(anchor)
+    if v is .Some(_e) {
+        return "invalid".clone()
+    }
+    return "trusted".clone()
+}
+
+// Verifies signature and requires author local or trusted.
+pub fn require_trusted_checkpoint(store: bline.store.Store, id: str) -> bline.snapshot.SignedCheckpoint needs { std.sys.Fs } fails { Error } {
+    let sc = s_read_checkpoint(store.clone(), id)?
+    if !bline.identity.verify_checkpoint(sc.clone()) {
+        fail Error.InvalidSignature
+    }
+    let local = s_load_identity(store.clone())?
+    if sc.payload.author.key_id == local.public.key_id {
+        return sc
+    }
+    let trust = s_load_trust(store)?
+    let found = bline.identity.trust_lookup(trust.clone(), sc.payload.author.key_id.clone())
+    let .Some(anchor) = found else { fail Error.UntrustedAuthor }
+    if anchor.status == bline.identity.TrustStatus.Revoked {
+        fail Error.RevokedAuthor
+    }
+    if bline.identity.validate_trust_anchor(anchor.clone()) is .Some(_e) {
+        fail Error.InvalidTrust
+    }
+    if anchor.signing_key != sc.payload.author.signing_key {
+        fail Error.InvalidSignature
+    }
+    return sc
+}
+
+pub fn read_checkpoint_manifest(store: bline.store.Store, checkpoint_id: str) -> bline.snapshot.Manifest needs { std.sys.Fs } fails { Error } {
+    let sc = s_read_checkpoint(store.clone(), checkpoint_id)?
+    return s_read_manifest(store, sc.payload.manifest.clone())?
+}
+
+pub fn merge_pending(store: bline.store.Store) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = s_load_merge_state(store)?
+    if st is .Some(pending) {
+        let _pending = pending
+        return true
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint creation
+// ---------------------------------------------------------------------------
+
+pub fn verify_actor_message(limits: bline.store.Limits, actor: str, message: str) fails { Error } {
+    if actor.len() == 0u64 || actor.len() > bline.snapshot.MAX_ACTOR_BYTES {
+        fail Error.InvalidArguments
+    }
+    let max_msg = if limits.max_message_bytes < bline.snapshot.MAX_MESSAGE_BYTES { limits.max_message_bytes } else { bline.snapshot.MAX_MESSAGE_BYTES }
+    if message.len() > max_msg {
+        fail Error.MessageTooLong
+    }
+}
+
+// Signs and stores a checkpoint over an already-stored manifest, then advances head.
+pub fn commit_checkpoint_record(
+    store: bline.store.Store,
+    identity: bline.identity.IdentityRecord,
+    actor: str,
+    message: str,
+    kind: bline.snapshot.CheckpointKind,
+    parents: Vec<str>,
+    manifest: bline.snapshot.Manifest,
+    created_at_ms: u64,
+) -> bline.snapshot.SignedCheckpoint needs { std.sys.Fs } fails { Error } {
+    let manifest_id_opt = bline.snapshot.manifest_id(manifest.clone()) ?? ""
+    if manifest_id_opt.len() == 0u64 {
+        fail Error.CorruptStore
+    }
+    let manifest_id = manifest_id_opt
+    let payload = bline.snapshot.CheckpointPayload {
+        version: 1u64,
+        parents: parents.clone(),
+        manifest: manifest_id,
+        author: bline.snapshot.CheckpointAuthor {
+            key_id: identity.public.key_id.clone(),
+            signing_key: identity.public.signing_key.clone(),
+        },
+        actor: actor.clone(),
+        message: message.clone(),
+        created_at_ms: created_at_ms,
+        kind: kind,
+    }
+    let sc_res = try {
+        bline.identity.sign_checkpoint(identity, payload.clone())?
+    }
+    let sc = match sc_res {
+        .Ok(v) => v,
+        .Err(e) => fail map_identity_error(e),
+    }
+    s_write_checkpoint(store.clone(), sc.clone())?
+    let cid_res = try {
+        bline.identity.require_verified_checkpoint_id(sc.clone())?
+    }
+    let cid = match cid_res {
+        .Ok(v) => v,
+        .Err(e) => fail map_identity_error(e),
+    }
+    s_set_head(store, cid)?
+    return sc
+}
+
+pub fn create_checkpoint_locked(
+    store: bline.store.Store,
+    actor: str,
+    message: str,
+    requested_kind: bline.snapshot.CheckpointKind,
+) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let config = s_load_config(store.clone())?
+    verify_actor_message(config.limits.clone(), actor.clone(), message.clone())?
+    let identity = s_load_identity(store.clone())?
+    let head = s_load_head(store.clone())?
+    if head is .None && requested_kind != bline.snapshot.CheckpointKind.Initial && requested_kind != bline.snapshot.CheckpointKind.Manual && requested_kind != bline.snapshot.CheckpointKind.AutoSync && requested_kind != bline.snapshot.CheckpointKind.AutoWrite {
+        // first checkpoint is always initial regardless of requested kind
+    }
+    let effective_kind = if head is .None { bline.snapshot.CheckpointKind.Initial } else { requested_kind }
+    let scan = scan_workspace(store.clone(), true)?
+    for b in scan.blobs.clone() {
+        if !s_has_object(store.clone(), b.id.clone())? {
+            s_write_object(store.clone(), b.id.clone(), b.bytes.clone())?
+        }
+    }
+    s_write_manifest(store.clone(), scan.manifest.clone())?
+    let parent_manifest = if head is .Some(h) { read_checkpoint_manifest(store.clone(), h)? } else { bline.snapshot.Manifest.empty() }
+    let diff = bline.snapshot.diff_manifests(parent_manifest, scan.manifest.clone())
+    let parents = Vec.new<str>()
+    if head is .Some(h) {
+        parents.push(h)
+    }
+    let now_ms = clock_now_ms()
+    let sc = commit_checkpoint_record(store.clone(), identity, actor.clone(), message.clone(), effective_kind, parents, scan.manifest.clone(), now_ms)?
+    let id = bline.identity.require_verified_checkpoint_id(sc.clone()) ?? ""
+    if id.len() == 0u64 {
+        fail Error.InvalidSignature
+    }
+    save_scan_cache(store, scan.clone())?
+    return CheckpointInfo {
+        id: id,
+        manifest: sc.payload.manifest.clone(),
+        parents: sc.payload.parents.clone(),
+        kind: bline.snapshot.checkpoint_kind_wire(effective_kind).clone(),
+        actor: actor.clone(),
+        message: message.clone(),
+        created_at_ms: now_ms,
+        files: scan.manifest.entries.len(),
+        added: diff.added.len(),
+        modified: diff.modified.len(),
+        deleted: diff.deleted.len(),
+        skipped_symlinks: scan.skipped_symlinks,
+        skipped_hardlinks: scan.skipped_hardlinks,
+        skipped_oversize: scan.skipped_oversize,
+    }
+}
+
+pub fn checkpoint(store: bline.store.Store, actor: str, message: str) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    return create_checkpoint_locked(store, actor, message, bline.snapshot.CheckpointKind.Manual)?
+}
+
+// ---------------------------------------------------------------------------
+// Status and log
+// ---------------------------------------------------------------------------
+
+pub fn status(store: bline.store.Store) -> StatusResult needs { std.sys.Fs } fails { Error } {
+    let head = s_load_head(store.clone())?
+    let local = s_load_identity(store.clone())?
+    let scan = scan_workspace(store.clone(), true)?
+    let head_manifest = if head is .Some(h) { read_checkpoint_manifest(store.clone(), h)? } else { bline.snapshot.Manifest.empty() }
+    let diff = bline.snapshot.diff_manifests(head_manifest, scan.manifest.clone())
+    let added = Vec.new<str>()
+    for e in diff.added.clone() {
+        added.push(e.path.clone())
+    }
+    let modified = Vec.new<str>()
+    for e in diff.modified.clone() {
+        modified.push(e.path.clone())
+    }
+    let deleted = Vec.new<str>()
+    for e in diff.deleted.clone() {
+        deleted.push(e.path.clone())
+    }
+    added.sort()
+    modified.sort()
+    deleted.sort()
+    let clean = added.len() == 0u64 && modified.len() == 0u64 && deleted.len() == 0u64
+    let pending = merge_pending(store)?
+    return StatusResult {
+        head: head,
+        clean: clean,
+        added: added,
+        modified: modified,
+        deleted: deleted,
+        files: scan.manifest.entries.len(),
+        skipped_symlinks: scan.skipped_symlinks,
+        skipped_hardlinks: scan.skipped_hardlinks,
+        skipped_oversize: scan.skipped_oversize,
+        merge_pending: pending,
+        local_key_id: local.public.key_id.clone(),
+    }
+}
+
+pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs } fails { Error } {
+    let head = s_load_head(store.clone())?
+    let all_ids = s_list_checkpoint_ids(store.clone())?
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    for cid in all_ids.clone() {
+        let sc = s_read_checkpoint(store.clone(), cid.clone())?
+        refs.push(bline.snapshot.CheckpointRef { id: cid.clone(), parents: sc.payload.parents.clone() })
+    }
+    let line = if head is .Some(h) {
+        let lo = bline.snapshot.dag_first_parent_line(refs.clone(), h)
+        match lo {
+            .Some(v) => v,
+            .None => Vec.new<str>(),
+        }
+    } else {
+        Vec.new<str>()
+    }
+    let total = line.len()
+    let entries = Vec.new<LogEntry>()
+    let mut_i = 0u64
+    while mut_i < line.len() {
+        if limit > 0u64 && entries.len() >= limit {
+            break
+        }
+        let cid = line[mut_i].clone()
+        let sc = s_read_checkpoint(store.clone(), cid.clone())?
+        let trust = checkpoint_trust(store.clone(), sc.clone())?
+        let m_res = try {
+            let m = s_read_manifest(store.clone(), sc.payload.manifest.clone())?
+            m.clone()
+        }
+        let mut_files = 0u64
+        let m: Option<bline.snapshot.Manifest> = match m_res {
+            .Ok(v) => .Some(v),
+            .Err(_e) => .None,
+        }
+        if m is .Some(manifest) {
+            mut_files = manifest.entries.len()
+        }
+        entries.push(LogEntry {
+            id: cid,
+            parents: sc.payload.parents.clone(),
+            kind: bline.snapshot.checkpoint_kind_wire(sc.payload.kind).clone(),
+            actor: sc.payload.actor.clone(),
+            message: sc.payload.message.clone(),
+            created_at_ms: sc.payload.created_at_ms,
+            manifest: sc.payload.manifest.clone(),
+            files: mut_files,
+            trust: trust,
+        })
+        mut_i += 1u64
+    }
+    let truncated = limit > 0u64 && total > limit
+    return LogResult { head: head, entries: entries, total: total, truncated: truncated }
+}
+
 pub fn core_ready() -> bool {
-    true
+    return true
 }

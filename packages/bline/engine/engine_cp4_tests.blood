@@ -1,0 +1,315 @@
+namespace bline.engine;
+
+priv fn t_write(root: str, rel: str, body: str) needs { std.sys.Fs } fails { Error } {
+    let abs = std.path.join(root.clone(), rel.clone())
+    let bytes = std.bytes.of_str(body.clone())
+    atomic_write_mode(abs, bytes, 420u32)?
+}
+
+priv fn t_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = fs_read_file(std.path.join(root, rel))?
+    let res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.InvalidText,
+    }
+}
+
+priv fn t_add_remote(store: bline.store.Store, name: str, hub: str, recipient: str) needs { std.sys.Fs } fails { Error } {
+    let recs = Vec.new<str>()
+    recs.push(recipient.clone())
+    let rec = bline.store.RemoteConfig {
+        name: name.clone(),
+        kind: "dir".clone(),
+        path: hub.clone(),
+        recipients: recs,
+    }
+    let add_res = try {
+        let _ = bline.store.Store.add_remote(store, rec)?
+    }
+    return match add_res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.InvalidRemote,
+    }
+}
+
+@tag("native")
+test "cp4 engine: checkpoint, status, log, masked read/write/delete, diff, and rewind" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-cp4-core-")?
+    defer td.close_quiet()
+        let root = td.path().clone()
+        let store = bline.store.init_store(root.clone())?
+        t_write(root.clone(), "a.txt".clone(), "alpha\n".clone())?
+        t_write(root.clone(), "secret.txt".clone(), "key sk-abcdefghijklmnop1234\n".clone())?
+        let c1 = checkpoint(store.clone(), "agent:test".clone(), "first".clone())?
+        assert c1.files == 2u64
+        let st1 = status(store.clone())?
+        assert st1.clean
+        assert st1.head == .Some(c1.id.clone())
+
+        let read = safe_read_file(store.clone(), "secret.txt".clone())?
+        assert !read.content.contains("sk-abcdefghijklmnop1234")
+        assert read.content.contains("[SECRET_1]")
+        assert read.tokens.len() == 1u64
+
+        let out_text = "saved ".clone()
+        out_text.push(read.content.clone())
+        let wr = safe_write_file(store.clone(), "out.txt".clone(), out_text)?
+        assert wr.tokens_restored == 1u64
+        assert t_read(root.clone(), "out.txt".clone())? == "saved key sk-abcdefghijklmnop1234\n"
+        let read2 = safe_read_file(store.clone(), "out.txt".clone())?
+        assert read2.content.contains("[SECRET_1]")
+
+        // Unknown token writes nothing.
+        let bad = try {
+            let _w = safe_write_file(store.clone(), "bad.txt".clone(), "token [SECRET_999]".clone())?
+            true
+        }
+        match bad {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "UnknownToken",
+        }
+        assert fs_exists(std.path.join(root.clone(), "bad.txt".clone()))? == false
+
+        t_write(root.clone(), "a.txt".clone(), "alpha changed\n".clone())?
+        t_write(root.clone(), "b.txt".clone(), "beta\n".clone())?
+        let st2 = status(store.clone())?
+        assert !st2.clean
+        assert st2.modified.len() == 1u64 && st2.added.len() == 2u64
+
+        let d = diff_workspace(store.clone(), .None)?
+        assert d.live
+        assert d.entries.len() == 3u64
+        assert d.total_entries == 3u64
+
+        let dry = rewind(store.clone(), c1.id.clone(), true, false)?
+        assert dry.dry_run && !dry.executed
+        assert dry.writes.len() == 1u64 && dry.deletes.len() == 2u64
+        assert t_read(root.clone(), "a.txt".clone())? == "alpha changed\n"
+
+        let no_confirm = try {
+            let _r = rewind(store.clone(), c1.id.clone(), false, false)?
+            true
+        }
+        match no_confirm {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "InvalidArguments",
+        }
+
+        let done = rewind(store.clone(), c1.id.clone(), false, true)?
+        assert done.executed && done.dry_run == false
+        assert t_read(root.clone(), "a.txt".clone())? == "alpha\n"
+        assert fs_exists(std.path.join(root.clone(), "b.txt".clone()))? == false
+        assert t_read(root.clone(), "secret.txt".clone())? == "key sk-abcdefghijklmnop1234\n"
+        let lg = log(store.clone(), 10u64)?
+        assert lg.total >= 3u64
+        assert lg.entries[0u64].kind == "rewind"
+        assert lg.entries[1u64].kind == "pre_restore"
+        let dry2 = try {
+            let _r = rewind(store.clone(), c1.id.clone(), false, true)?
+            true
+        }
+        match dry2 {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "AlreadyAtTarget",
+        }
+    }
+}
+
+@tag("native")
+test "cp4 engine: import_git imports live tree and refuses non-git or existing store" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-cp4-git-")?
+    defer td.close_quiet()
+        let root = td.path().clone()
+        let git_dir = std.path.join(root.clone(), ".git".clone())
+        std.sys.Fs.create_dir_mode(git_dir.clone(), 493u32)?
+        let head_path = std.path.join(git_dir.clone(), "HEAD".clone())
+        atomic_write_mode(head_path, std.bytes.of_str("ref: refs/heads/main\n"), 420u32)?
+        let refs_dir = std.path.join(git_dir.clone(), "refs".clone())
+        std.sys.Fs.create_dir_mode(refs_dir.clone(), 493u32)?
+        let heads_dir = std.path.join(refs_dir, "heads".clone())
+        std.sys.Fs.create_dir_mode(heads_dir.clone(), 493u32)?
+        atomic_write_mode(
+            std.path.join(heads_dir, "main".clone()),
+            std.bytes.of_str("0123456789abcdef0123456789abcdef01234567\n"),
+            420u32,
+        )?
+        t_write(root.clone(), "hello.txt".clone(), "hello\n".clone())?
+        t_write(root.clone(), ".gitignore".clone(), "ignored.log\n".clone())?
+        t_write(root.clone(), "ignored.log".clone(), "ignored\n".clone())?
+        let imp = import_git(root.clone(), "".clone())?
+        assert imp.metadata_found
+        assert imp.files == 2u64
+        assert imp.message == "git import: main@0123456789ab"
+        assert imp.checkpoint_id.len() == 64u64
+        let store = bline.store.Store.open(root.clone())
+        let st = status(store.clone())?
+        assert st.clean
+        assert st.head == .Some(imp.checkpoint_id.clone())
+        let again = try {
+            let _i = import_git(root.clone(), "".clone())?
+            true
+        }
+        match again {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "AlreadyInitialized",
+        }
+
+        let td2 = std.r#test.TempDir.with_prefix("bline-cp4-nogit-")?
+        defer td2.close_quiet()
+        let root2 = td2.path().clone()
+        let nogit = try {
+            let _i = import_git(root2.clone(), "".clone())?
+            true
+        }
+        match nogit {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "NotGitWorkspace",
+        }
+    }
+}
+
+@tag("native")
+test "cp4 engine: sync push and pull fast-forward with encrypted signed bundles" {
+    provide { std.sys.Host } {
+        let td_a = std.r#test.TempDir.with_prefix("bline-cp4-a-")?
+        defer td_a.close_quiet()
+        let td_b = std.r#test.TempDir.with_prefix("bline-cp4-b-")?
+        defer td_b.close_quiet()
+        let hub_td = std.r#test.TempDir.with_prefix("bline-cp4-hub-")?
+        defer hub_td.close_quiet()
+        let root_a = td_a.path().clone()
+        let root_b = td_b.path().clone()
+        let hub = std.path.join(hub_td.path().clone(), "hub".clone())
+        let sa = bline.store.init_store(root_a.clone())?
+        let sb = bline.store.init_store(root_b.clone())?
+        let ia = bline.store.Store.load_identity(sa.clone())?
+        let ib = bline.store.Store.load_identity(sb.clone())?
+        // Cross trust.
+        let ta = bline.store.Store.load_trust(sa.clone())?
+        let ta2 = bline.identity.trust_add(ta, bline.identity.TrustAnchor {
+            key_id: ib.public.key_id.clone(),
+            signing_key: ib.public.signing_key.clone(),
+            encryption_key: ib.public.encryption_key.clone(),
+            label: "bob".clone(),
+            status: bline.identity.TrustStatus.Trusted,
+            added_at_ms: 1u64,
+            revoked_at_ms: .None,
+        })?
+        let _saved = bline.store.Store.save_trust(sa.clone(), ta2)?
+        let tb = bline.store.Store.load_trust(sb.clone())?
+        let tb2 = bline.identity.trust_add(tb, bline.identity.TrustAnchor {
+            key_id: ia.public.key_id.clone(),
+            signing_key: ia.public.signing_key.clone(),
+            encryption_key: ia.public.encryption_key.clone(),
+            label: "alice".clone(),
+            status: bline.identity.TrustStatus.Trusted,
+            added_at_ms: 1u64,
+            revoked_at_ms: .None,
+        })?
+        let _saved_b = bline.store.Store.save_trust(sb.clone(), tb2)?
+        let _ra = bline.store.Store.add_remote(sa.clone(), bline.store.RemoteConfig {
+            name: "hub".clone(), kind: "dir".clone(), path: hub.clone(), recipients: [ib.public.key_id.clone()],
+        })?
+        let _rb = bline.store.Store.add_remote(sb.clone(), bline.store.RemoteConfig {
+            name: "hub".clone(), kind: "dir".clone(), path: hub.clone(), recipients: [ia.public.key_id.clone()],
+        })?
+        t_write(root_a.clone(), "shared.txt".clone(), "base\n".clone())?
+        let ca = checkpoint(sa.clone(), "agent:a".clone(), "base".clone())?
+        let push = sync_push(sa.clone(), "hub".clone(), "agent:a".clone())?
+        assert push.recipients.len() == 1u64 && push.recipients[0u64].status == "published"
+        let pull = sync_pull(sb.clone(), "hub".clone(), false)?
+        assert pull.imported.len() == 1u64 && pull.rejected.len() == 0u64
+        assert pull.fast_forwarded
+        assert pull.head == .Some(ca.id.clone())
+        assert t_read(root_b.clone(), "shared.txt".clone())? == "base\n"
+    }
+}
+
+@tag("native")
+test "cp4 engine: sync_merge conflict lifecycle follows merge_take and merge_commit" {
+    provide { std.sys.Host } {
+        let td_a = std.r#test.TempDir.with_prefix("bline-cp4-ma-")?
+        defer td_a.close_quiet()
+        let td_b = std.r#test.TempDir.with_prefix("bline-cp4-mb-")?
+        defer td_b.close_quiet()
+        let hub_td = std.r#test.TempDir.with_prefix("bline-cp4-mh-")?
+        defer hub_td.close_quiet()
+        let root_a = td_a.path().clone()
+        let root_b = td_b.path().clone()
+        let hub = std.path.join(hub_td.path().clone(), "hub".clone())
+        let sa = bline.store.init_store(root_a.clone())?
+        let sb = bline.store.init_store(root_b.clone())?
+        let ia = bline.store.Store.load_identity(sa.clone())?
+        let ib = bline.store.Store.load_identity(sb.clone())?
+        let ta = bline.store.Store.load_trust(sa.clone())?
+        let ta2 = bline.identity.trust_add(ta, bline.identity.TrustAnchor {
+            key_id: ib.public.key_id.clone(), signing_key: ib.public.signing_key.clone(),
+            encryption_key: ib.public.encryption_key.clone(), label: "bob".clone(),
+            status: bline.identity.TrustStatus.Trusted, added_at_ms: 1u64, revoked_at_ms: .None,
+        })?
+        let _sa = bline.store.Store.save_trust(sa.clone(), ta2)?
+        let tb = bline.store.Store.load_trust(sb.clone())?
+        let tb2 = bline.identity.trust_add(tb, bline.identity.TrustAnchor {
+            key_id: ia.public.key_id.clone(), signing_key: ia.public.signing_key.clone(),
+            encryption_key: ia.public.encryption_key.clone(), label: "alice".clone(),
+            status: bline.identity.TrustStatus.Trusted, added_at_ms: 1u64, revoked_at_ms: .None,
+        })?
+        let _sb = bline.store.Store.save_trust(sb.clone(), tb2)?
+        let _ra = bline.store.Store.add_remote(sa.clone(), bline.store.RemoteConfig {
+            name: "hub".clone(), kind: "dir".clone(), path: hub.clone(), recipients: [ib.public.key_id.clone()],
+        })?
+        let _rb = bline.store.Store.add_remote(sb.clone(), bline.store.RemoteConfig {
+            name: "hub".clone(), kind: "dir".clone(), path: hub.clone(), recipients: [ia.public.key_id.clone()],
+        })?
+        t_write(root_a.clone(), "same.txt".clone(), "line1\nbase\nline3\n".clone())?
+        let cbase = checkpoint(sa.clone(), "agent:a".clone(), "base".clone())?
+        let _pa = sync_push(sa.clone(), "hub".clone(), "agent:a".clone())?
+        let _pb = sync_pull(sb.clone(), "hub".clone(), false)?
+        t_write(root_a.clone(), "same.txt".clone(), "line1\nours-a\nline3\n".clone())?
+        let _ca = checkpoint(sa.clone(), "agent:a".clone(), "ours".clone())?
+        t_write(root_b.clone(), "same.txt".clone(), "line1\ntheirs-b\nline3\n".clone())?
+        let _cb = checkpoint(sb.clone(), "agent:b".clone(), "theirs".clone())?
+        let _pub_b = sync_push(sb.clone(), "hub".clone(), "agent:b".clone())?
+        let _pull_a = sync_pull(sa.clone(), "hub".clone(), false)?
+
+        // Dry run conflict preview writes nothing.
+        let dry = sync_merge(sa.clone(), .Some("bob".clone()), .None, true, "".clone())?
+        assert dry.dry_run && !dry.clean
+        assert dry.conflicts.len() == 1u64
+
+        let res = sync_merge(sa.clone(), .Some("bob".clone()), .None, false, "resolve".clone())?
+        assert !res.merged && !res.clean
+        assert res.conflicts.len() == 1u64
+        assert res.merge_checkpoint is .None
+
+        // Pending merge blocks checkpoint and rewind.
+        let blocked = try {
+            let _c = checkpoint(sa.clone(), "agent:a".clone(), "blocked".clone())?
+            true
+        }
+        match blocked {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "MergeInProgress",
+        }
+        let taken = merge_take(sa.clone(), "same.txt".clone(), "theirs".clone())?
+        assert taken.deleted == false && taken.remaining == 0u64
+        assert t_read(root_a.clone(), "same.txt".clone())? == "line1\ntheirs-b\nline3\n"
+        let committed = merge_commit(sa.clone(), "agent:a".clone(), "merge done".clone())?
+        assert committed.files >= 1u64
+        let st = status(sa.clone())?
+        assert st.clean && !st.merge_pending
+        let no_pending = try {
+            let _m = merge_commit(sa.clone(), "agent:a".clone(), "again".clone())?
+            true
+        }
+        match no_pending {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "NoPendingMerge",
+        }
+        // silence unused variables
+        let _ = cbase
+    }
+}

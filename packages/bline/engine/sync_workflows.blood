@@ -1,0 +1,741 @@
+namespace bline.engine;
+
+// ---------------------------------------------------------------------------
+// Result types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PushRecipientResult {
+    pub recipient_key_id: str,
+    pub status: str,
+    pub bundle_id: Option<str>,
+    pub checkpoints: u64,
+    pub objects: u64,
+    pub error: Option<Error>,
+}
+
+@derive(Eq, Show)
+pub struct SyncPushResult {
+    pub remote: str,
+    pub head: Option<str>,
+    pub auto_sync: Option<str>,
+    pub recipients: Vec<PushRecipientResult>,
+}
+
+@derive(Eq, Show)
+pub struct PullBundleReport {
+    pub bundle_id: str,
+    pub status: str,
+    pub code: Option<Error>,
+    pub sender_key_id: Option<str>,
+    pub head: Option<str>,
+    pub checkpoints: u64,
+    pub objects: u64,
+}
+
+@derive(Eq, Show)
+pub struct PeerView {
+    pub author_key_id: str,
+    pub label: Option<str>,
+    pub tips: Vec<str>,
+    pub relation: str,
+}
+
+@derive(Eq, Show)
+pub struct SyncPullResult {
+    pub remote: str,
+    pub dry_run: bool,
+    pub blocked: bool,
+    pub imported: Vec<PullBundleReport>,
+    pub rejected: Vec<PullBundleReport>,
+    pub peers: Vec<PeerView>,
+    pub fast_forwarded: bool,
+    pub fast_forward_target: Option<str>,
+    pub head: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ApplySummary {
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Error code names and small helpers
+// ---------------------------------------------------------------------------
+
+pub fn error_code(e: Error) -> str {
+    if e == Error.MergeInProgress { return "MergeInProgress".clone() }
+    if e == Error.WrongRecipient { return "WrongRecipient".clone() }
+    if e == Error.DecryptFailed { return "DecryptFailed".clone() }
+    if e == Error.LimitExceeded { return "LimitExceeded".clone() }
+    if e == Error.BadEnvelope { return "BadEnvelope".clone() }
+    if e == Error.InvalidSignature { return "InvalidSignature".clone() }
+    if e == Error.UntrustedSender { return "UntrustedSender".clone() }
+    if e == Error.UntrustedAuthor { return "UntrustedAuthor".clone() }
+    if e == Error.RevokedAuthor { return "RevokedAuthor".clone() }
+    if e == Error.MissingObject { return "MissingObject".clone() }
+    if e == Error.MissingCheckpoint { return "MissingObject".clone() }
+    if e == Error.CorruptObject { return "CorruptObject".clone() }
+    if e == Error.AmbiguousPeerTip { return "AmbiguousPeerTip".clone() }
+    if e == Error.AmbiguousMergeBase { return "AmbiguousMergeBase".clone() }
+    if e == Error.UpToDate { return "UpToDate".clone() }
+    if e == Error.AlreadyAtTarget { return "AlreadyAtTarget".clone() }
+    if e == Error.NoPendingMerge { return "NoPendingMerge".clone() }
+    if e == Error.NotConflicted { return "NotConflicted".clone() }
+    if e == Error.PathUnsafe { return "PathUnsafe".clone() }
+    if e == Error.InvalidPath { return "InvalidPath".clone() }
+    if e == Error.ReservedPath { return "ReservedPath".clone() }
+    if e == Error.RemoteNotFound { return "RemoteNotFound".clone() }
+    if e == Error.UnknownToken { return "UnknownToken".clone() }
+    if e == Error.Busy { return "Busy".clone() }
+    if e == Error.InvalidArguments { return "InvalidArguments".clone() }
+    if e == Error.NotInitialized { return "NotInitialized".clone() }
+    if e == Error.NotFound { return "NotFound".clone() }
+    if e == Error.TooLarge { return "TooLarge".clone() }
+    if e == Error.InvalidText {
+        return "InvalidText".clone()
+    }
+    if e == Error.MessageTooLong {
+        return "MessageTooLong".clone()
+    }
+    if e == Error.AlreadyInitialized {
+        return "AlreadyInitialized".clone()
+    }
+    if e == Error.NotGitWorkspace {
+        return "NotGitWorkspace".clone()
+    }
+    if e == Error.InvalidRemote {
+        return "InvalidRemote".clone()
+    }
+    if e == Error.InvalidTrust {
+        return "InvalidTrust".clone()
+    }
+    if e == Error.InvalidIdentity {
+        return "InvalidIdentity".clone()
+    }
+    if e == Error.InvalidRecord {
+        return "InvalidRecord".clone()
+    }
+    if e == Error.CorruptStore {
+        return "CorruptStore".clone()
+    }
+    if e == Error.IoFailure {
+        return "IoFailure".clone()
+    }
+    if e == Error.UnsupportedVersion {
+        return "UnsupportedVersion".clone()
+    }
+    if e == Error.AlreadyExists {
+        return "AlreadyExists".clone()
+    }
+    if e == Error.NoPendingChange {
+        return "NoPendingChange".clone()
+    }
+    if e == Error.UntrustedRecipient {
+        return "UntrustedRecipient".clone()
+    }
+    if e == Error.RevokedRecipient {
+        return "RevokedRecipient".clone()
+    }
+    if e == Error.LimitExceeded {
+        return "LimitExceeded".clone()
+    }
+    return "Internal".clone()
+}
+
+priv fn arr32(v: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 && i < v.len() {
+        out[i] = v[i]
+        i += 1u64
+    }
+    return out
+}
+
+priv fn arr12(v: Vec<u8>) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let i = 0u64
+    while i < 12u64 && i < v.len() {
+        out[i] = v[i]
+        i += 1u64
+    }
+    return out
+}
+
+priv fn sync_limits_for(config: bline.store.Config) -> bline.sync.Limits {
+    let limits = bline.sync.Limits.default()
+    limits.max_bundle_bytes = config.limits.max_bundle_bytes
+    limits.max_bundle_entries = config.limits.max_bundle_entries
+    return limits
+}
+
+priv fn abs_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    return match res {
+        .Ok(v) => v,
+        .Err(_e) => false,
+    }
+}
+
+priv fn collect_local_refs(store: bline.store.Store) -> Vec<bline.snapshot.CheckpointRef> needs { std.sys.Fs } fails { Error } {
+    let ids = s_list_checkpoint_ids(store.clone())?
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    for id in ids {
+        let sc = s_read_checkpoint(store.clone(), id.clone())?
+        refs.push(bline.snapshot.CheckpointRef { id: id.clone(), parents: sc.payload.parents.clone() })
+    }
+    return refs
+}
+
+priv fn collect_local_view(store: bline.store.Store) -> bline.sync.LocalView needs { std.sys.Fs } fails { Error } {
+    let ids = s_list_checkpoint_ids(store.clone())?
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    let manifests = Vec.new<bline.snapshot.Manifest>()
+    let object_ids = Vec.new<str>()
+    let identity = s_load_identity(store.clone())?
+    for id in ids.clone() {
+        let sc = s_read_checkpoint(store.clone(), id.clone())?
+        refs.push(bline.snapshot.CheckpointRef { id: id.clone(), parents: sc.payload.parents.clone() })
+        let manifest = s_read_manifest(store.clone(), sc.payload.manifest.clone())?
+        let mid_opt = bline.snapshot.manifest_id(manifest.clone()) ?? ""
+        if mid_opt.len() > 0u64 && !object_ids.contains(mid_opt.clone()) {
+            object_ids.push(mid_opt.clone())
+        }
+        for e in manifest.entries.clone() {
+            if !object_ids.contains(e.blob.clone()) {
+                object_ids.push(e.blob.clone())
+            }
+        }
+        manifests.push(manifest)
+    }
+    return bline.sync.LocalView {
+        local_key_id: identity.public.key_id.clone(),
+        local_checkpoint_refs: refs,
+        local_manifests: manifests,
+        local_object_ids: object_ids,
+    }
+}
+
+priv fn find_delivered_index(state: bline.store.RemoteState, recipient_key_id: str) -> Option<u64> {
+    let i = 0u64
+    while i < state.delivered.len() {
+        if state.delivered[i].recipient_key_id == recipient_key_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn find_peer_index(state: bline.store.RemoteState, author_key_id: str) -> Option<u64> {
+    let i = 0u64
+    while i < state.peer_tips.len() {
+        if state.peer_tips[i].author_key_id == author_key_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn find_checkpoint_by_id(cps: Vec<bline.snapshot.SignedCheckpoint>, id: str) -> Option<bline.snapshot.SignedCheckpoint> {
+    for sc in cps {
+        let cid = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
+        if cid == id {
+            return .Some(sc.clone())
+        }
+    }
+    return .None
+}
+
+// ---------------------------------------------------------------------------
+// Applying a target manifest to the live workspace (fast-forward / merge)
+// ---------------------------------------------------------------------------
+
+pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest) needs { std.sys.Fs } fails { Error } {
+    let plan = bline.snapshot.diff_manifests(current, target)
+    for e in plan.added.clone() {
+        validate_rel(e.path.clone())?
+        preflight_path(store.clone(), e.path.clone())?
+    }
+    for e in plan.modified.clone() {
+        validate_rel(e.path.clone())?
+        preflight_path(store.clone(), e.path.clone())?
+        let st_opt = fs_lstat_opt(ws_path(store.clone(), e.path.clone()))
+        if st_opt is .Some(st) {
+            if st.kind != .File {
+                fail Error.PathUnsafe
+            }
+        }
+    }
+    for e in plan.deleted.clone() {
+        validate_rel(e.path.clone())?
+        let st_opt = fs_lstat_opt(ws_path(store.clone(), e.path.clone()))
+        if st_opt is .Some(st) {
+            if st.kind != .File {
+                fail Error.PathUnsafe
+            }
+        }
+    }
+}
+
+pub fn apply_manifest_to_workspace(
+    store: bline.store.Store,
+    current: bline.snapshot.Manifest,
+    target: bline.snapshot.Manifest,
+) -> ApplySummary needs { std.sys.Fs } fails { Error } {
+    preflight_apply(store.clone(), current.clone(), target.clone())?
+    let plan = bline.snapshot.diff_manifests(current, target)
+    for e in plan.added.clone() {
+        let bytes = s_read_object(store.clone(), e.blob.clone())?
+        let abs = ws_path(store.clone(), e.path.clone())
+        let parent_dir = std.path.parent(abs.clone()) ?? ""
+        if parent_dir.len() > 0u64 {
+            fs_ensure_dir_mode(parent_dir, 493u32)?
+        }
+        let mode = if e.executable { 493u32 } else { 420u32 }
+        atomic_write_mode(abs, bytes, mode)?
+    }
+    for e in plan.modified.clone() {
+        let bytes = s_read_object(store.clone(), e.blob.clone())?
+        let abs = ws_path(store.clone(), e.path.clone())
+        let mode = if e.executable { 493u32 } else { 420u32 }
+        atomic_write_mode(abs, bytes, mode)?
+    }
+    for e in plan.deleted.clone() {
+        let abs = ws_path(store.clone(), e.path.clone())
+        if fs_exists(abs.clone())? {
+            fs_remove_file(abs)?
+        }
+        cleanup_empty_dirs(store.clone(), e.path.clone())?
+    }
+    return ApplySummary { added: plan.added.len(), modified: plan.modified.len(), deleted: plan.deleted.len() }
+}
+
+// ---------------------------------------------------------------------------
+// Push
+// ---------------------------------------------------------------------------
+
+pub fn sync_push(store: bline.store.Store, remote_name: str, actor: str) -> SyncPushResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    let remote_opt = s_find_remote(store.clone(), remote_name.clone())?
+    let .Some(remote) = remote_opt else { fail Error.RemoteNotFound }
+    if remote.kind != "dir" || remote.path.len() == 0u64 || remote.path.byte(0u64) != 47u8 {
+        fail Error.InvalidRemote
+    }
+    let trust = s_load_trust(store.clone())?
+    let recipient_pubs = Vec.new<bline.identity.IdentityPublic>()
+    for kid in remote.recipients.clone() {
+        let anchor_opt = bline.identity.trust_lookup(trust.clone(), kid.clone())
+        let .Some(anchor) = anchor_opt else { fail Error.UntrustedRecipient }
+        if anchor.status == bline.identity.TrustStatus.Revoked {
+            fail Error.RevokedRecipient
+        }
+        let pub_id = bline.identity.IdentityPublic {
+            key_id: anchor.key_id.clone(),
+            signing_key: anchor.signing_key.clone(),
+            encryption_key: anchor.encryption_key.clone(),
+        }
+        if bline.identity.validate_public_identity(pub_id.clone()) is .Some(_e) {
+            fail Error.InvalidTrust
+        }
+        recipient_pubs.push(pub_id)
+    }
+    let config = s_load_config(store.clone())?
+    let sl = sync_limits_for(config.clone())
+    let identity = s_load_identity(store.clone())?
+    let head_opt = s_load_head(store.clone())?
+    let live = scan_workspace(store.clone(), true)?
+    let mut_head = ""
+    let mut_auto: Option<str> = .None
+    let mut_need_checkpoint = true
+    if head_opt is .Some(hid) {
+        let hm = read_checkpoint_manifest(store.clone(), hid.clone())?
+        if hm == live.manifest {
+            mut_head = hid
+            mut_need_checkpoint = false
+        }
+    }
+    if mut_need_checkpoint {
+        let info = create_checkpoint_locked(store.clone(), actor.clone(), "sync push".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+        mut_head = info.id
+        mut_auto = .Some(mut_head.clone())
+    }
+    let ids = s_list_checkpoint_ids(store.clone())?
+    let cps = Vec.new<bline.snapshot.SignedCheckpoint>()
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    let manifests = Vec.new<bline.snapshot.Manifest>()
+    for id in ids.clone() {
+        let sc = s_read_checkpoint(store.clone(), id.clone())?
+        let m = s_read_manifest(store.clone(), sc.payload.manifest.clone())?
+        cps.push(sc.clone())
+        refs.push(bline.snapshot.CheckpointRef { id: id.clone(), parents: sc.payload.parents.clone() })
+        manifests.push(m)
+    }
+    let mut_state = s_load_remote_state(store.clone(), remote.name.clone())?
+    let results = Vec.new<PushRecipientResult>()
+    for rec in recipient_pubs.clone() {
+        let key_id = rec.key_id.clone()
+        let delivered_ids = Vec.new<str>()
+        let d_opt = find_delivered_index(mut_state.clone(), key_id.clone())
+        if d_opt is .Some(di) {
+            for cid in mut_state.delivered[di].checkpoint_ids.clone() {
+                delivered_ids.push(cid.clone())
+            }
+        }
+        let closure_opt = bline.sync.select_closure(refs.clone(), mut_head.clone(), delivered_ids.clone())
+        let .Some(closure) = closure_opt else { fail Error.MissingObject }
+        if closure.checkpoint_ids.len() == 0u64 {
+            results.push(PushRecipientResult {
+                recipient_key_id: key_id.clone(),
+                status: "up_to_date".clone(),
+                bundle_id: .None,
+                checkpoints: 0u64,
+                objects: 0u64,
+                error: .None,
+            })
+            continue
+        }
+        let selected_scs = Vec.new<bline.snapshot.SignedCheckpoint>()
+        for cid in closure.checkpoint_ids.clone() {
+            let sc_opt = find_checkpoint_by_id(cps.clone(), cid.clone())
+            let .Some(sc) = sc_opt else { fail Error.MissingObject }
+            selected_scs.push(sc)
+        }
+        let objs_opt = bline.sync.select_objects(cps.clone(), closure.checkpoint_ids.clone(), manifests.clone())
+        let .Some(objs) = objs_opt else { fail Error.MissingObject }
+        let objects = Vec.new<bline.sync.ObjectBlob>()
+        for mid in objs.manifest_ids.clone() {
+            let bytes = s_read_object(store.clone(), mid.clone())?
+            objects.push(bline.sync.ObjectBlob { kind: bline.sync.OBJECT_KIND_MANIFEST, bytes: bytes })
+        }
+        for bid in objs.blob_ids.clone() {
+            let bytes = s_read_object(store.clone(), bid.clone())?
+            objects.push(bline.sync.ObjectBlob { kind: bline.sync.OBJECT_KIND_BLOB, bytes: bytes })
+        }
+        let content = bline.sync.BundleContent {
+            version: bline.sync.INNER_VERSION,
+            sender: identity.public.clone(),
+            head: mut_head.clone(),
+            checkpoints: selected_scs,
+            objects: objects.clone(),
+        }
+        let eph = arr32(random_bytes(32u64)?)
+        let ck = arr32(random_bytes(32u64)?)
+        let wn = arr12(random_bytes(12u64)?)
+        let pn = arr12(random_bytes(12u64)?)
+        let seal_res = try {
+            let b = bline.sync.seal_bundle(rec.clone(), identity.clone(), content.clone(), eph, ck, wn, pn, sl.clone())?
+            b.clone()
+        }
+        let sealed = match seal_res {
+            .Ok(b) => b,
+            .Err(e) => {
+                results.push(PushRecipientResult {
+                    recipient_key_id: key_id.clone(),
+                    status: "failed".clone(),
+                    bundle_id: .None,
+                    checkpoints: closure.checkpoint_ids.len(),
+                    objects: objects.len(),
+                    error: .Some(map_sync_error(e)),
+                })
+                continue
+            }
+        }
+        let bid = bline.sync.bundle_id_from_bytes(sealed.clone())
+        let hub_bundles = std.path.join(remote.path.clone(), "bundles".clone())
+        let out_dir = std.path.join(hub_bundles, key_id.clone())
+        fs_ensure_dir_mode(remote.path.clone(), 493u32)?
+        fs_ensure_dir_mode(hub_bundles, 493u32)?
+        fs_ensure_dir_mode(out_dir.clone(), 493u32)?
+        let mut_fname = bid.clone()
+        mut_fname.push(".blinebundle")
+        let pub_res = try {
+            atomic_write_mode(std.path.join(out_dir, mut_fname), sealed.clone(), 420u32)?
+            true
+        }
+        let published = match pub_res {
+            .Ok(v) => v,
+            .Err(_e) => false,
+        }
+        if !published {
+            results.push(PushRecipientResult {
+                recipient_key_id: key_id.clone(),
+                status: "failed".clone(),
+                bundle_id: .None,
+                checkpoints: closure.checkpoint_ids.len(),
+                objects: objects.len(),
+                error: .Some(Error.IoFailure),
+            })
+            continue
+        }
+        let d_idx = find_delivered_index(mut_state.clone(), key_id.clone())
+        if d_idx is .Some(di) {
+            for cid in closure.checkpoint_ids.clone() {
+                if !mut_state.delivered[di].checkpoint_ids.contains(cid.clone()) {
+                    mut_state.delivered[di].checkpoint_ids.push(cid.clone())
+                }
+            }
+        } else {
+            mut_state.delivered.push(bline.store.DeliveredEntry {
+                recipient_key_id: key_id.clone(),
+                checkpoint_ids: closure.checkpoint_ids.clone(),
+            })
+        }
+        s_save_remote_state(store.clone(), mut_state.clone())?
+        results.push(PushRecipientResult {
+            recipient_key_id: key_id.clone(),
+            status: "published".clone(),
+            bundle_id: .Some(bid),
+            checkpoints: closure.checkpoint_ids.len(),
+            objects: objects.len(),
+            error: .None,
+        })
+    }
+        return SyncPushResult {
+        remote: remote.name,
+        head: .Some(mut_head),
+        auto_sync: mut_auto,
+        recipients: results,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pull
+// ---------------------------------------------------------------------------
+
+pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> SyncPullResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let remote_opt = s_find_remote(store.clone(), remote_name.clone())?
+    let .Some(remote) = remote_opt else { fail Error.RemoteNotFound }
+    if remote.kind != "dir" || remote.path.len() == 0u64 || remote.path.byte(0u64) != 47u8 {
+        fail Error.InvalidRemote
+    }
+    let pending = merge_pending(store.clone())?
+    if pending && !dry_run {
+        fail Error.MergeInProgress
+    }
+    let identity = s_load_identity(store.clone())?
+    let trust = s_load_trust(store.clone())?
+    let config = s_load_config(store.clone())?
+    let sl = sync_limits_for(config.clone())
+    let mut_state = s_load_remote_state(store.clone(), remote.name.clone())?
+    let inbox = std.path.join(std.path.join(remote.path.clone(), "bundles".clone()), identity.public.key_id.clone())
+    let names_res = try {
+        if abs_dir_exists(inbox.clone()) {
+            fs_list_names(inbox.clone())?
+        } else {
+            Vec.new<str>()
+        }
+    }
+    let names = match names_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.IoFailure,
+    }
+    let imported = Vec.new<PullBundleReport>()
+    let rejected = Vec.new<PullBundleReport>()
+    let suffix = ".blinebundle".clone()
+    let mut_processed_count = 0u64
+    for name in names {
+        if mut_processed_count >= 16u64 {
+            break
+        }
+        if !name.ends_with(suffix.clone()) {
+            continue
+        }
+        let stem = name[0u64..name.len() - suffix.len()].clone()
+        if mut_state.processed.contains(stem.clone()) {
+            continue
+        }
+        mut_processed_count += 1u64
+        let path = std.path.join(inbox.clone(), name.clone())
+        let bytes = fs_read_file(path.clone())?
+        if bytes.len() > sl.max_bundle_bytes {
+            rejected.push(PullBundleReport {
+                bundle_id: stem.clone(),
+                status: "rejected".clone(),
+                code: .Some(Error.LimitExceeded),
+                sender_key_id: .None,
+                head: .None,
+                checkpoints: 0u64,
+                objects: 0u64,
+            })
+            continue
+        }
+        let open_res = try {
+            let o = bline.sync.open_bundle(bytes.clone(), identity.clone(), sl.clone())?
+            o.clone()
+        }
+        let opened = match open_res {
+            .Ok(o) => o,
+            .Err(e) => {
+                rejected.push(PullBundleReport {
+                    bundle_id: stem.clone(),
+                    status: "rejected".clone(),
+                    code: .Some(map_sync_error(e)),
+                    sender_key_id: .None,
+                    head: .None,
+                    checkpoints: 0u64,
+                    objects: 0u64,
+                })
+                continue
+            }
+        }
+        let local_view = collect_local_view(store.clone())?
+        let verify_res = try {
+            let v = bline.sync.verify_opened_bundle(opened.clone(), local_view.clone(), trust.clone(), sl.clone())?
+            v.clone()
+        }
+        let verified = match verify_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                rejected.push(PullBundleReport {
+                    bundle_id: opened.bundle_id.clone(),
+                    status: "rejected".clone(),
+                    code: .Some(map_sync_error(e)),
+                    sender_key_id: .None,
+                    head: .None,
+                    checkpoints: 0u64,
+                    objects: 0u64,
+                })
+                continue
+            }
+        }
+        if dry_run {
+            imported.push(PullBundleReport {
+                bundle_id: verified.bundle_id.clone(),
+                status: "would_import".clone(),
+                code: .None,
+                sender_key_id: .Some(verified.sender.key_id.clone()),
+                head: .Some(verified.head.clone()),
+                checkpoints: verified.checkpoints.len(),
+                objects: verified.objects.len(),
+            })
+            continue
+        }
+        for obj in verified.objects.clone() {
+            s_write_object(store.clone(), obj.id.clone(), obj.bytes.clone())?
+        }
+        for sc in verified.checkpoints.clone() {
+            s_write_checkpoint(store.clone(), sc.clone())?
+        }
+        mut_state.processed.push(verified.bundle_id.clone())
+        let p_idx = find_peer_index(mut_state.clone(), verified.sender.key_id.clone())
+        let refs_after = collect_local_refs(store.clone())?
+        let mut_candidates = Vec.new<str>()
+        if p_idx is .Some(pi) {
+            for t in mut_state.peer_tips[pi].tips.clone() {
+                mut_candidates.push(t.clone())
+            }
+        }
+        mut_candidates.push(verified.head.clone())
+        let tips_max = bline.sync.maximal_tips(refs_after, mut_candidates)
+        if p_idx is .Some(pi) {
+            mut_state.peer_tips[pi].tips = tips_max
+        } else {
+            mut_state.peer_tips.push(bline.store.PeerTip {
+                author_key_id: verified.sender.key_id.clone(),
+                tips: tips_max,
+            })
+        }
+        s_save_remote_state(store.clone(), mut_state.clone())?
+        imported.push(PullBundleReport {
+            bundle_id: verified.bundle_id.clone(),
+            status: "imported".clone(),
+            code: .None,
+            sender_key_id: .Some(verified.sender.key_id.clone()),
+            head: .Some(verified.head.clone()),
+            checkpoints: verified.checkpoints.len(),
+            objects: verified.objects.len(),
+        })
+    }
+    let mut_ff_target: Option<str> = .None
+    let mut_ff_done = false
+    if !dry_run && imported.len() > 0u64 {
+        let state2 = s_load_remote_state(store.clone(), remote.name.clone())?
+        let all_refs = collect_local_refs(store.clone())?
+        let all_tips = Vec.new<str>()
+        for pt in state2.peer_tips.clone() {
+            for t in pt.tips.clone() {
+                all_tips.push(t.clone())
+            }
+        }
+        let tips_max = bline.sync.maximal_tips(all_refs.clone(), all_tips)
+        let head_now = s_load_head(store.clone())?
+        let live = scan_workspace(store.clone(), true)?
+        let mut_clean = false
+        if head_now is .Some(hid) {
+            let hm = read_checkpoint_manifest(store.clone(), hid.clone())?
+            if hm == live.manifest {
+                mut_clean = true
+            }
+        } else if live.manifest.entries.len() == 0u64 {
+            mut_clean = true
+        }
+        if mut_clean && tips_max.len() == 1u64 {
+            let tip = tips_max[0u64].clone()
+            let mut_can_ff = false
+            if head_now is .Some(hid) {
+                if hid != tip && bline.snapshot.dag_is_ancestor(all_refs.clone(), hid.clone(), tip.clone()) {
+                    mut_can_ff = true
+                }
+            } else {
+                mut_can_ff = true
+            }
+            if mut_can_ff {
+                let target_manifest = read_checkpoint_manifest(store.clone(), tip.clone())?
+                let _summary = apply_manifest_to_workspace(store.clone(), live.manifest.clone(), target_manifest)?
+                s_set_head(store.clone(), tip.clone())?
+                mut_ff_target = .Some(tip)
+                mut_ff_done = true
+            }
+        }
+    }
+    let final_head = s_load_head(store.clone())?
+    let final_refs = collect_local_refs(store.clone())?
+    let state3 = s_load_remote_state(store.clone(), remote.name.clone())?
+    let peers = Vec.new<PeerView>()
+    for pt in state3.peer_tips.clone() {
+        let label: Option<str> = if bline.identity.trust_lookup(trust.clone(), pt.author_key_id.clone()) is .Some(anchor) {
+            .Some(anchor.label.clone())
+        } else {
+            .None
+        }
+        let rel = bline.sync.relation_to_tips(final_refs.clone(), final_head.clone(), pt.tips.clone())
+        let rel_str = if rel == bline.sync.Relation.Same {
+            "same".clone()
+        } else if rel == bline.sync.Relation.Ahead {
+            "ahead".clone()
+        } else if rel == bline.sync.Relation.Behind {
+            "behind".clone()
+        } else {
+            "diverged".clone()
+        }
+        peers.push(PeerView {
+            author_key_id: pt.author_key_id.clone(),
+            label: label,
+            tips: pt.tips.clone(),
+            relation: rel_str,
+        })
+    }
+    return SyncPullResult {
+        remote: remote.name,
+        dry_run: dry_run,
+        blocked: pending && dry_run,
+        imported: imported,
+        rejected: rejected,
+        peers: peers,
+        fast_forwarded: mut_ff_done,
+        fast_forward_target: mut_ff_target,
+        head: final_head,
+    }
+}

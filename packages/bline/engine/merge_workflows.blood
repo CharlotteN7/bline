@@ -1,0 +1,855 @@
+namespace bline.engine;
+
+// ---------------------------------------------------------------------------
+// Public result types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MergeConflictPreview {
+    pub path: str,
+    pub kind: str,
+    pub ours_present: bool,
+    pub theirs_present: bool,
+    pub preview: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct MergeResult {
+    pub status: str,
+    pub dry_run: bool,
+    pub target: str,
+    pub base: Option<str>,
+    pub head: Option<str>,
+    pub fast_forwarded: bool,
+    pub merged: bool,
+    pub clean: bool,
+    pub auto_sync: Option<str>,
+    pub merge_checkpoint: Option<str>,
+    pub conflicts: Vec<MergeConflictPreview>,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+}
+
+@derive(Eq, Show)
+pub struct MergeTakeResult {
+    pub path: str,
+    pub side: str,
+    pub deleted: bool,
+    pub bytes: u64,
+    pub remaining: u64,
+}
+
+@derive(Eq, Show)
+pub struct MergeCommitResult {
+    pub checkpoint: str,
+    pub head: str,
+    pub files: u64,
+}
+
+@derive(Eq, Show)
+pub struct MergeAbortResult {
+    pub head: Option<str>,
+    pub pre_restore: Option<str>,
+    pub rewind: Option<str>,
+    pub already_restored: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Local helpers (file-local duplicates of workspace helpers)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct WriteOp {
+    path: str,
+    bytes: Vec<u8>,
+    executable: bool,
+}
+
+priv fn mf_mode(executable: bool) -> u32 {
+    if executable {
+        return 493u32
+    }
+    return 420u32
+}
+
+priv fn mf_refs(store: bline.store.Store) -> Vec<bline.snapshot.CheckpointRef> needs { std.sys.Fs } fails { Error } {
+    let ids = s_list_checkpoint_ids(store.clone())?
+    let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    for cid in ids {
+        let sc = s_read_checkpoint(store.clone(), cid.clone())?
+        refs.push(bline.snapshot.CheckpointRef { id: cid.clone(), parents: sc.payload.parents.clone() })
+    }
+    return refs
+}
+
+priv fn mf_manifest_eq(a: bline.snapshot.Manifest, b: bline.snapshot.Manifest) -> bool {
+    return a == b
+}
+
+priv fn mf_find_entry(manifest: bline.snapshot.Manifest, path: str) -> Option<bline.snapshot.ManifestEntry> {
+    let i = 0u64
+    while i < manifest.entries.len() {
+        if manifest.entries[i].path == path {
+            return .Some(manifest.entries[i].clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn mf_ensure_parents(store: bline.store.Store, rel: str) needs { std.sys.Fs } fails { Error } {
+    let n = rel.len()
+    let i = 0u64
+    while i < n {
+        if rel.byte(i) == 47u8 {
+            let prefix = rel[0u64..i].clone()
+            fs_ensure_dir_mode(ws_path(store.clone(), prefix), 493u32)?
+        }
+        i += 1u64
+    }
+}
+
+priv fn mf_cleanup_dirs(store: bline.store.Store, rel: str) needs { std.sys.Fs } fails { Error } {
+    let n = rel.len()
+    if n == 0u64 {
+        return
+    }
+    let mut_end = 0u64
+    let mut_i = n
+    while mut_i > 0u64 {
+        if rel.byte(mut_i - 1u64) == 47u8 {
+            mut_end = mut_i - 1u64
+            break
+        }
+        mut_i -= 1u64
+    }
+    let mut_cur = mut_end
+    while mut_cur > 0u64 {
+        let abs = ws_path(store.clone(), rel[0u64..mut_cur].clone())
+        fs_remove_quiet(abs)
+        let mut_next = 0u64
+        let mut_j = 0u64
+        while mut_j < mut_cur {
+            if rel.byte(mut_j) == 47u8 {
+                mut_next = mut_j
+            }
+            mut_j += 1u64
+        }
+        if mut_next == 0u64 {
+            break
+        }
+        mut_cur = mut_next
+    }
+}
+
+priv fn mf_text_of_bytes(bytes: Vec<u8>) -> Option<str> {
+    let res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    return match res {
+        .Ok(t) => .Some(t),
+        .Err(_e) => .None,
+    }
+}
+
+priv fn mf_conflict_kind(cf: Option<bline.snapshot.MergeConflict>) -> str {
+    if cf is .Some(c) {
+        if c == bline.snapshot.MergeConflict.BothAdded {
+            return "both_added".clone()
+        }
+        if c == bline.snapshot.MergeConflict.BothModified {
+            return "both_modified".clone()
+        }
+        if c == bline.snapshot.MergeConflict.ModifyDeleteOursDeleted {
+            return "modify_delete_ours_deleted".clone()
+        }
+        if c == bline.snapshot.MergeConflict.ModifyDeleteTheirsDeleted {
+            return "modify_delete_theirs_deleted".clone()
+        }
+        return "executable".clone()
+    }
+    return "conflict".clone()
+}
+
+priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for w in writes {
+        validate_rel(w.path.clone())?
+        preflight_path(store.clone(), w.path.clone())?
+        let st_opt = fs_lstat_opt(ws_path(store.clone(), w.path.clone()))
+        if st_opt is .Some(st) {
+            if st.kind != .File {
+                fail Error.PathUnsafe
+            }
+        }
+    }
+    for p in deletes {
+        validate_rel(p.clone())?
+        let st_opt = fs_lstat_opt(ws_path(store.clone(), p.clone()))
+        if st_opt is .Some(st) {
+            if st.kind != .File {
+                fail Error.PathUnsafe
+            }
+        }
+    }
+}
+
+priv fn mf_apply_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for w in writes {
+        mf_ensure_parents(store.clone(), w.path.clone())?
+        atomic_write_mode(ws_path(store.clone(), w.path.clone()), w.bytes, mf_mode(w.executable))?
+    }
+    for p in deletes {
+        let abs = ws_path(store.clone(), p.clone())
+        if fs_exists(abs.clone())? {
+            fs_remove_file(abs)?
+        }
+        mf_cleanup_dirs(store.clone(), p.clone())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sync_merge
+// ---------------------------------------------------------------------------
+
+pub fn sync_merge(
+    store: bline.store.Store,
+    peer: Option<str>,
+    checkpoint: Option<str>,
+    dry_run: bool,
+    message: str,
+) -> MergeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if (peer is .None && checkpoint is .None) || (peer is .Some(p) && checkpoint is .Some(c)) {
+        let _ = peer
+        let _ = checkpoint
+        fail Error.InvalidArguments
+    }
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    let mut_target = ""
+    if checkpoint is .Some(cid) {
+        let _sc = require_trusted_checkpoint(store.clone(), cid.clone())?
+        mut_target = cid.clone()
+    } else if peer is .Some(sel) {
+        let trust = s_load_trust(store.clone())?
+        let mut_found_key = ""
+        for anchor in trust.anchors.clone() {
+            if anchor.key_id == sel || anchor.label == sel {
+                mut_found_key = anchor.key_id.clone()
+            }
+        }
+        if mut_found_key.len() == 0u64 {
+            fail Error.InvalidArguments
+        }
+        let remotes = s_load_remotes(store.clone())?
+        let all_tips = Vec.new<str>()
+        for rem in remotes {
+            let st = s_load_remote_state(store.clone(), rem.name.clone())?
+            for pt in st.peer_tips {
+                if pt.author_key_id == mut_found_key {
+                    for t in pt.tips {
+                        if !all_tips.contains(t.clone()) {
+                            all_tips.push(t.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let refs = mf_refs(store.clone())?
+        let tips_max = bline.sync.maximal_tips(refs, all_tips)
+        if tips_max.len() != 1u64 {
+            fail Error.AmbiguousPeerTip
+        }
+        mut_target = tips_max[0u64].clone()
+        let _sc = require_trusted_checkpoint(store.clone(), mut_target.clone())?
+    }
+    if mut_target.len() == 0u64 {
+        fail Error.InvalidArguments
+    }
+    let target_id = mut_target
+    let target_sc = require_trusted_checkpoint(store.clone(), target_id.clone())?
+    let target_manifest = s_read_manifest(store.clone(), target_sc.payload.manifest.clone())?
+    let head_opt = s_load_head(store.clone())?
+    let refs = mf_refs(store.clone())?
+    let live = scan_workspace(store.clone(), true)?
+    let ours_manifest = live.manifest.clone()
+    let config = s_load_config(store.clone())?
+
+    // Fast-forward / up-to-date checks.
+    if head_opt is .Some(h_view) {
+        let h = h_view.clone()
+        if h == target_id || bline.snapshot.dag_is_ancestor(refs.clone(), target_id.clone(), h.clone()) {
+            return MergeResult {
+                status: "up_to_date".clone(),
+                dry_run: dry_run,
+                target: target_id,
+                base: .None,
+                head: .Some(h),
+                fast_forwarded: false,
+                merged: false,
+                clean: true,
+                auto_sync: .None,
+                merge_checkpoint: .None,
+                conflicts: Vec.new<MergeConflictPreview>(),
+                added: 0u64,
+                modified: 0u64,
+                deleted: 0u64,
+            }
+        }
+        if bline.snapshot.dag_is_ancestor(refs.clone(), h.clone(), target_id.clone()) {
+            if dry_run {
+                return MergeResult {
+                    status: "fast_forward".clone(),
+                    dry_run: true,
+                    target: target_id,
+                    base: .None,
+                    head: .Some(h),
+                    fast_forwarded: false,
+                    merged: false,
+                    clean: true,
+                    auto_sync: .None,
+                    merge_checkpoint: .None,
+                    conflicts: Vec.new<MergeConflictPreview>(),
+                    added: 0u64,
+                    modified: 0u64,
+                    deleted: 0u64,
+                }
+            }
+            let lock = s_acquire_lock(store.clone())?
+            defer bline.store.Store.release_lock(lock)
+            if merge_pending(store.clone())? {
+                fail Error.MergeInProgress
+            }
+            let head_manifest = read_checkpoint_manifest(store.clone(), h.clone())?
+            let mut_auto: Option<str> = .None
+            if !mf_manifest_eq(ours_manifest.clone(), head_manifest) {
+                let ai = create_checkpoint_locked(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+                mut_auto = .Some(ai.id)
+            }
+            let _sum = apply_manifest_to_workspace(store.clone(), ours_manifest, target_manifest)?
+            s_set_head(store.clone(), target_id.clone())?
+            return MergeResult {
+                status: "fast_forward".clone(),
+                dry_run: false,
+                target: target_id.clone(),
+                base: .None,
+                head: .Some(target_id),
+                fast_forwarded: true,
+                merged: false,
+                clean: true,
+                auto_sync: mut_auto,
+                merge_checkpoint: .None,
+                conflicts: Vec.new<MergeConflictPreview>(),
+                added: 0u64,
+                modified: 0u64,
+                deleted: 0u64,
+            }
+        }
+    } else {
+        // No local head: fast-forward to target when workspace is clean, preserving dirty state first.
+        if dry_run {
+            return MergeResult {
+                status: "fast_forward".clone(),
+                dry_run: true,
+                target: target_id,
+                base: .None,
+                head: .None,
+                fast_forwarded: false,
+                merged: false,
+                clean: true,
+                auto_sync: .None,
+                merge_checkpoint: .None,
+                conflicts: Vec.new<MergeConflictPreview>(),
+                added: 0u64,
+                modified: 0u64,
+                deleted: 0u64,
+            }
+        }
+        let lock = s_acquire_lock(store.clone())?
+        defer bline.store.Store.release_lock(lock)
+        if merge_pending(store.clone())? {
+            fail Error.MergeInProgress
+        }
+        let mut_auto: Option<str> = .None
+        if ours_manifest.entries.len() > 0u64 {
+            let ai = create_checkpoint_locked(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+            mut_auto = .Some(ai.id)
+        }
+        let _sum = apply_manifest_to_workspace(store.clone(), ours_manifest, target_manifest)?
+        s_set_head(store.clone(), target_id.clone())?
+        return MergeResult {
+            status: "fast_forward".clone(),
+            dry_run: false,
+            target: target_id.clone(),
+            base: .None,
+            head: .Some(target_id),
+            fast_forwarded: true,
+            merged: false,
+            clean: true,
+            auto_sync: mut_auto,
+            merge_checkpoint: .None,
+            conflicts: Vec.new<MergeConflictPreview>(),
+            added: 0u64,
+            modified: 0u64,
+            deleted: 0u64,
+        }
+    }
+
+    // Diverged: compute the merge base.
+    let mut_base_manifest = bline.snapshot.Manifest.empty()
+    let mut_base_label: Option<str> = .None
+    let mut_base_id = ""
+    let .Some(head_id) = head_opt else { fail Error.CorruptStore }
+    let lcas_opt = bline.snapshot.dag_lowest_common_ancestors(refs.clone(), head_id.clone(), target_id.clone())
+    let lcas = lcas_opt ?? Vec.new<str>()
+    if lcas.len() > 1u64 {
+        fail Error.AmbiguousMergeBase
+    }
+    if lcas.len() == 1u64 {
+        mut_base_id = lcas[0u64].clone()
+        mut_base_label = .Some(lcas[0u64].clone())
+        mut_base_manifest = read_checkpoint_manifest(store.clone(), lcas[0u64].clone())?
+    }
+    let plan = bline.snapshot.plan_merge(mut_base_manifest.clone(), ours_manifest.clone(), target_manifest.clone())
+
+    if dry_run {
+        let previews = Vec.new<MergeConflictPreview>()
+        for op in plan.ops.clone() {
+            if op.action == bline.snapshot.MergeAction.Conflict {
+                let oe = mf_find_entry(ours_manifest.clone(), op.path.clone())
+                let te = mf_find_entry(target_manifest.clone(), op.path.clone())
+                previews.push(MergeConflictPreview {
+                    path: op.path.clone(),
+                    kind: mf_conflict_kind(op.conflict),
+                    ours_present: oe != .None,
+                    theirs_present: te != .None,
+                    preview: .None,
+                })
+            }
+        }
+        let clean = previews.len() == 0u64
+        return MergeResult {
+            status: "dry_run".clone(),
+            dry_run: true,
+            target: target_id,
+            base: mut_base_label,
+            head: .Some(head_id),
+            fast_forwarded: false,
+            merged: false,
+            clean: clean,
+            auto_sync: .None,
+            merge_checkpoint: .None,
+            conflicts: previews,
+            added: 0u64,
+            modified: 0u64,
+            deleted: 0u64,
+        }
+    }
+
+    // Execute merge.
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    if merge_pending(store.clone())? {
+        fail Error.MergeInProgress
+    }
+    let head_before = s_load_head(store.clone())?
+    let .Some(h_before) = head_before else { fail Error.CorruptStore }
+    let mut_auto: Option<str> = .None
+    let mut_pre_merge = h_before.clone()
+    let head_manifest_before = read_checkpoint_manifest(store.clone(), h_before.clone())?
+    if !mf_manifest_eq(ours_manifest.clone(), head_manifest_before) {
+        let ai = create_checkpoint_locked(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+        mut_auto = .Some(ai.id.clone())
+        mut_pre_merge = ai.id.clone()
+    }
+    let pre_merge_head = mut_pre_merge
+    let mut_entries = Vec.new<bline.snapshot.ManifestEntry>()
+    let mut_writes = Vec.new<WriteOp>()
+    let mut_deletes = Vec.new<str>()
+    let mut_conflicts = Vec.new<bline.store.MergeConflictRecord>()
+    let mut_previews = Vec.new<MergeConflictPreview>()
+    let mut_vault = s_load_vault(store.clone())?
+    let mut_vault_changed = false
+    let merge_limits = bline.sync.Limits.default()
+
+    for op in plan.ops.clone() {
+        let p = op.path.clone()
+        let base_e = mf_find_entry(mut_base_manifest.clone(), p.clone())
+        let ours_e = mf_find_entry(ours_manifest.clone(), p.clone())
+        let theirs_e = mf_find_entry(target_manifest.clone(), p.clone())
+        if op.action == bline.snapshot.MergeAction.Ours {
+            if ours_e is .Some(oe) {
+                mut_entries.push(oe)
+            }
+        } else if op.action == bline.snapshot.MergeAction.Theirs {
+            if theirs_e is .Some(te) {
+                let bytes = s_read_object(store.clone(), te.blob.clone())?
+                mut_writes.push(WriteOp { path: p.clone(), bytes: bytes, executable: te.executable })
+                mut_entries.push(te)
+            }
+        } else if op.action == bline.snapshot.MergeAction.Delete {
+            mut_deletes.push(p.clone())
+        } else if op.action == bline.snapshot.MergeAction.None {
+            // nothing
+        } else {
+            // Conflict: materialize working-tree content and record descriptor.
+            let mut_base_blob = ""
+            let mut_base_present = false
+            let mut_base_exec = false
+            if base_e is .Some(be) {
+                mut_base_blob = be.blob.clone()
+                mut_base_present = true
+                mut_base_exec = be.executable
+            }
+            let mut_ours_blob = ""
+            let mut_ours_present = false
+            let mut_ours_exec = false
+            if ours_e is .Some(oe) {
+                mut_ours_blob = oe.blob.clone()
+                mut_ours_present = true
+                mut_ours_exec = oe.executable
+            }
+            let mut_theirs_blob = ""
+            let mut_theirs_present = false
+            let mut_theirs_exec = false
+            if theirs_e is .Some(te) {
+                mut_theirs_blob = te.blob.clone()
+                mut_theirs_present = true
+                mut_theirs_exec = te.executable
+            }
+            let mut_kind = mf_conflict_kind(op.conflict)
+            let mut_preview: Option<str> = .None
+            let mut_handled = false
+
+            if op.conflict is .Some(cf) && (cf == bline.snapshot.MergeConflict.BothModified || cf == bline.snapshot.MergeConflict.BothAdded) {
+                let .Some(oe) = ours_e.clone() else { fail Error.CorruptStore }
+                let .Some(te) = theirs_e.clone() else { fail Error.CorruptStore }
+                let ours_bytes = fs_read_file(ws_path(store.clone(), p.clone()))?
+                let theirs_bytes = s_read_object(store.clone(), te.blob.clone())?
+                let base_bytes = if base_e is .Some(be) { s_read_object(store.clone(), be.blob.clone())? } else { Vec.new<u8>() }
+                if oe.blob == te.blob && oe.executable != te.executable {
+                    mut_kind = "executable".clone()
+                    mut_writes.push(WriteOp { path: p.clone(), bytes: ours_bytes, executable: oe.executable })
+                    mut_previews.push(MergeConflictPreview { path: p.clone(), kind: mut_kind.clone(), ours_present: true, theirs_present: true, preview: .None })
+                    mut_handled = true
+                } else {
+                    let base_text_opt = mf_text_of_bytes(base_bytes.clone())
+                    let ours_text_opt = mf_text_of_bytes(ours_bytes.clone())
+                    let theirs_text_opt = mf_text_of_bytes(theirs_bytes.clone())
+                    if base_text_opt is .Some(bt) && ours_text_opt is .Some(ot) && theirs_text_opt is .Some(tt) &&
+                        bline.sync.is_mergeable_text(base_bytes.clone(), merge_limits.clone()) &&
+                        bline.sync.is_mergeable_text(ours_bytes.clone(), merge_limits.clone()) &&
+                        bline.sync.is_mergeable_text(theirs_bytes.clone(), merge_limits.clone()) {
+                        let tr_res = try {
+                                    let tr = bline.sync.merge_text(bt.clone(), ot.clone(), tt.clone(), merge_limits.clone())?
+                                    tr.clone()
+                                }
+                                let tr = match tr_res {
+                                    .Ok(v) => v,
+                                    .Err(e) => fail map_sync_error(e),
+                                }
+                        if tr.clean {
+                            let merged_bytes: [u8] = tr.merged.clone()
+                            let new_id = bline.snapshot.blob_id(merged_bytes.clone())
+                            s_write_object(store.clone(), new_id.clone(), merged_bytes)?
+                            mut_writes.push(WriteOp { path: p.clone(), bytes: std.bytes.of_str(tr.merged.clone()), executable: oe.executable })
+                            mut_entries.push(bline.snapshot.ManifestEntry {
+                                path: p.clone(),
+                                blob: new_id,
+                                size: tr.merged.len(),
+                                executable: oe.executable,
+                            })
+                            mut_handled = true
+                        } else {
+                            mut_kind = "text".clone()
+                            let marker_bytes = std.bytes.of_str(tr.merged.clone())
+                            mut_writes.push(WriteOp { path: p.clone(), bytes: marker_bytes, executable: oe.executable })
+                            let masked = bline.mask.mask_text(tr.merged.clone(), mut_vault.clone())
+                            if masked.changed {
+                                mut_vault = masked.vault.clone()
+                                mut_vault_changed = true
+                            }
+                            mut_preview = .Some(masked.masked.clone())
+                            mut_handled = true
+                        }
+                    } else {
+                        mut_kind = "binary".clone()
+                        mut_handled = true
+                    }
+                }
+            } else if op.conflict is .Some(cf) && cf == bline.snapshot.MergeConflict.ModifyDeleteOursDeleted {
+                let .Some(te) = theirs_e.clone() else { fail Error.CorruptStore }
+                let theirs_bytes = s_read_object(store.clone(), te.blob.clone())?
+                mut_kind = "modify_delete_ours_deleted".clone()
+                mut_writes.push(WriteOp { path: p.clone(), bytes: theirs_bytes, executable: te.executable })
+                mut_handled = true
+            } else if op.conflict is .Some(cf) && cf == bline.snapshot.MergeConflict.ModifyDeleteTheirsDeleted {
+                mut_kind = "modify_delete_theirs_deleted".clone()
+                mut_handled = true
+            } else {
+                let .Some(oe) = ours_e.clone() else { fail Error.CorruptStore }
+                let ours_bytes = fs_read_file(ws_path(store.clone(), p.clone()))?
+                mut_kind = "executable".clone()
+                mut_writes.push(WriteOp { path: p.clone(), bytes: ours_bytes, executable: oe.executable })
+                mut_handled = true
+            }
+            let _ = mut_handled
+            mut_conflicts.push(bline.store.MergeConflictRecord {
+                path: p.clone(),
+                kind: mut_kind.clone(),
+                base_blob: mut_base_blob,
+                ours_blob: mut_ours_blob,
+                theirs_blob: mut_theirs_blob,
+                base_present: mut_base_present,
+                ours_present: mut_ours_present,
+                theirs_present: mut_theirs_present,
+                base_executable: mut_base_exec,
+                ours_executable: mut_ours_exec,
+                theirs_executable: mut_theirs_exec,
+                resolved: false,
+            })
+            if mut_preview != .None || mut_kind != "text" {
+                mut_previews.push(MergeConflictPreview {
+                    path: p.clone(),
+                    kind: mut_kind.clone(),
+                    ours_present: mut_ours_present,
+                    theirs_present: mut_theirs_present,
+                    preview: mut_preview,
+                })
+            }
+        }
+    }
+    if mut_vault_changed {
+        s_save_vault(store.clone(), mut_vault.clone())?
+    }
+    mf_preflight_writes(store.clone(), mut_writes.clone(), mut_deletes.clone())?
+
+    if mut_conflicts.len() == 0u64 {
+        let final_manifest = bline.snapshot.make_manifest(mut_entries)
+        // Note: deletes are applied below; final_manifest covers kept/replaced entries.
+        mf_apply_writes(store.clone(), mut_writes, mut_deletes)?
+        let message_use = if message.len() == 0u64 { "merge".clone() } else { message.clone() }
+        verify_actor_message(config.limits.clone(), "agent:sync_merge".clone(), message_use.clone())?
+        let identity = s_load_identity(store.clone())?
+        let sc = commit_checkpoint_record(
+            store.clone(),
+            identity,
+            "agent:sync_merge".clone(),
+            message_use,
+            bline.snapshot.CheckpointKind.Merge,
+            [pre_merge_head.clone(), target_id.clone()],
+            final_manifest.clone(),
+            clock_now_ms(),
+        )?
+        let id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
+        if id_opt.len() == 0u64 {
+            fail Error.CorruptStore
+        }
+        let new_id = id_opt
+        let dp = bline.snapshot.diff_manifests(ours_manifest.clone(), final_manifest)
+        return MergeResult {
+            status: "merged".clone(),
+            dry_run: false,
+            target: target_id,
+            base: mut_base_label,
+            head: .Some(new_id.clone()),
+            fast_forwarded: false,
+            merged: true,
+            clean: true,
+            auto_sync: mut_auto,
+            merge_checkpoint: .Some(new_id),
+            conflicts: Vec.new<MergeConflictPreview>(),
+            added: dp.added.len(),
+            modified: dp.modified.len(),
+            deleted: dp.deleted.len(),
+        }
+    }
+    mf_apply_writes(store.clone(), mut_writes, mut_deletes)?
+    let state = bline.store.MergeState {
+        version: 1u64,
+        pre_merge_head: pre_merge_head.clone(),
+        target: target_id.clone(),
+        base: mut_base_id.clone(),
+        conflicts: mut_conflicts,
+    }
+    s_save_merge_state(store.clone(), state)?
+    return MergeResult {
+        status: "conflict".clone(),
+        dry_run: false,
+        target: target_id,
+        base: mut_base_label,
+        head: .Some(pre_merge_head),
+        fast_forwarded: false,
+        merged: false,
+        clean: false,
+        auto_sync: mut_auto,
+        merge_checkpoint: .None,
+        conflicts: mut_previews,
+        added: 0u64,
+        modified: 0u64,
+        deleted: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// merge_take / merge_commit / merge_abort
+// ---------------------------------------------------------------------------
+
+pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeResult needs { std.sys.Fs } fails { Error } {
+    if side != "ours" && side != "theirs" {
+        fail Error.InvalidArguments
+    }
+    validate_rel(path.clone())?
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let state_opt = s_load_merge_state(store.clone())?
+    let .Some(state) = state_opt else { fail Error.NoPendingMerge }
+    let mut_ci = 0u64
+    let mut_found = false
+    let ci = 0u64
+    while ci < state.conflicts.len() {
+        if state.conflicts[ci].path == path {
+            mut_ci = ci
+            mut_found = true
+        }
+        ci += 1u64
+    }
+    if !mut_found || state.conflicts[mut_ci].resolved {
+        fail Error.NotConflicted
+    }
+    let rec = state.conflicts[mut_ci].clone()
+    let mut_present = rec.ours_present
+    let mut_blob = rec.ours_blob.clone()
+    let mut_exec = rec.ours_executable
+    if side == "theirs" {
+        mut_present = rec.theirs_present
+        mut_blob = rec.theirs_blob.clone()
+        mut_exec = rec.theirs_executable
+    }
+    let abs = ws_path(store.clone(), path.clone())
+    let mut_deleted = false
+    let mut_bytes = 0u64
+    if mut_present {
+        if mut_blob.len() == 0u64 {
+            fail Error.CorruptStore
+        }
+        preflight_path(store.clone(), path.clone())?
+        let bytes = s_read_object(store.clone(), mut_blob.clone())?
+        mut_bytes = bytes.len()
+        mf_ensure_parents(store.clone(), path.clone())?
+        atomic_write_mode(abs, bytes, mf_mode(mut_exec))?
+    } else {
+        if fs_exists(abs.clone())? {
+            fs_remove_file(abs)?
+        }
+        mf_cleanup_dirs(store.clone(), path.clone())?
+        mut_deleted = true
+    }
+    let next = state.clone()
+    let rec_next = next.conflicts[mut_ci].clone()
+    rec_next.resolved = true
+    next.conflicts[mut_ci] = rec_next
+    s_save_merge_state(store.clone(), next.clone())?
+    let mut_remaining = 0u64
+    for c in next.conflicts {
+        if !c.resolved {
+            mut_remaining += 1u64
+        }
+    }
+    return MergeTakeResult {
+        path: path.clone(),
+        side: side.clone(),
+        deleted: mut_deleted,
+        bytes: mut_bytes,
+        remaining: mut_remaining,
+    }
+}
+
+pub fn merge_commit(store: bline.store.Store, actor: str, message: str) -> MergeCommitResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let state_opt = s_load_merge_state(store.clone())?
+    let .Some(state) = state_opt else { fail Error.NoPendingMerge }
+    let head_opt = s_load_head(store.clone())?
+    let .Some(head_id) = head_opt else { fail Error.CorruptStore }
+    let config = s_load_config(store.clone())?
+    let msg = if message.len() == 0u64 { "merge".clone() } else { message.clone() }
+    verify_actor_message(config.limits.clone(), actor.clone(), msg.clone())?
+    let live = scan_workspace(store.clone(), true)?
+    let identity = s_load_identity(store.clone())?
+    let sc = commit_checkpoint_record(
+        store.clone(),
+        identity,
+        actor,
+        msg,
+        bline.snapshot.CheckpointKind.Merge,
+        [head_id, state.target.clone()],
+        live.manifest.clone(),
+        clock_now_ms(),
+    )?
+    let id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
+    if id_opt.len() == 0u64 {
+        fail Error.CorruptStore
+    }
+    s_clear_merge_state(store.clone())?
+    return MergeCommitResult {
+        checkpoint: id_opt.clone(),
+        head: id_opt,
+        files: live.manifest.entries.len(),
+    }
+}
+
+pub fn merge_abort(store: bline.store.Store) -> MergeAbortResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lock = s_acquire_lock(store.clone())?
+    let st_res = try {
+        let st = s_load_merge_state(store.clone())?
+        st
+    }
+    let state_opt = match st_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            bline.store.Store.release_lock(lock)
+            fail e
+        },
+    }
+    let .Some(state) = state_opt else {
+        bline.store.Store.release_lock(lock)
+        fail Error.NoPendingMerge
+    }
+    let clear_res = try {
+        let _u = s_clear_merge_state(store.clone())?
+        true
+    }
+    match clear_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            bline.store.Store.release_lock(lock)
+            fail e
+        },
+    }
+    bline.store.Store.release_lock(lock)
+    let pre = state.pre_merge_head.clone()
+    let rw_res = try {
+        let r = rewind(store.clone(), pre.clone(), false, true)?
+        r.clone()
+    }
+    let rw = match rw_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e == Error.AlreadyAtTarget {
+                return MergeAbortResult {
+                    head: .Some(pre),
+                    pre_restore: .None,
+                    rewind: .None,
+                    already_restored: true,
+                }
+            }
+            fail e
+        },
+    }
+    return MergeAbortResult {
+        head: rw.head,
+        pre_restore: rw.pre_restore,
+        rewind: rw.rewind,
+        already_restored: false,
+    }
+}

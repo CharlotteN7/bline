@@ -1,3 +1,4 @@
 {
-  "lexicon": true
+  "lexicon": true,
+  "allow": ["needless_clone", "clone_in_loop", "redundant_self_copy"]
 }
