@@ -423,9 +423,6 @@ pub fn safe_delete_file(
 
 pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) -> DiffResult needs { std.sys.Fs } fails { Error } {
     let config = s_load_config(store.clone())?
-    let lock = s_acquire_lock(store.clone())?
-    defer bline.store.Store.release_lock(lock)
-    let mut_vault = s_load_vault(store.clone())?
     let head = s_load_head(store.clone())?
     let mut_base_label: Option<str> = .None
     let mut_base_manifest = bline.snapshot.Manifest.empty()
@@ -438,6 +435,10 @@ pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) ->
         mut_base_label = .Some(hid.clone())
     }
     let live = scan_workspace(store.clone(), true)?
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let mut_vault = s_load_vault(store.clone())?
+    let vault_before = mut_vault.entries.len()
     let plan = bline.snapshot.diff_manifests(mut_base_manifest.clone(), live.manifest.clone())
     let mut_entries = Vec.new<DiffEntry>()
     let mut_total = plan.added.len() + plan.modified.len() + plan.deleted.len()
@@ -550,7 +551,9 @@ pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) ->
             truncated: mut_entry_trunc,
         })
     }
-    s_save_vault(store.clone(), mut_vault)?
+    if mut_vault.entries.len() != vault_before {
+        s_save_vault(store.clone(), mut_vault.clone())?
+    }
     let _ = mut_trunc_flag
     return DiffResult {
         base: mut_base_label,
@@ -611,25 +614,25 @@ pub fn rewind(
     }
     let _target_sc = require_trusted_checkpoint(store.clone(), target_id.clone())?
     let target_manifest = read_checkpoint_manifest(store.clone(), target_id.clone())?
-    let live = scan_workspace(store.clone(), true)?
-    if manifest_equal(live.manifest.clone(), target_manifest.clone()) {
-        fail Error.AlreadyAtTarget
-    }
-    let plan = bline.snapshot.diff_manifests(live.manifest.clone(), target_manifest.clone())
-    let mut_writes = Vec.new<str>()
-    for e in plan.added.clone() {
-        mut_writes.push(e.path.clone())
-    }
-    for e in plan.modified.clone() {
-        mut_writes.push(e.path.clone())
-    }
-    let mut_deletes = Vec.new<str>()
-    for e in plan.deleted.clone() {
-        mut_deletes.push(e.path.clone())
-    }
-    preflight_rewind(store.clone(), plan.clone())?
-    let head_before = s_load_head(store.clone())?
     if dry_run {
+        let live = scan_workspace(store.clone(), true)?
+        if manifest_equal(live.manifest.clone(), target_manifest.clone()) {
+            fail Error.AlreadyAtTarget
+        }
+        let plan = bline.snapshot.diff_manifests(live.manifest.clone(), target_manifest.clone())
+        let mut_writes = Vec.new<str>()
+        for e in plan.added.clone() {
+            mut_writes.push(e.path.clone())
+        }
+        for e in plan.modified.clone() {
+            mut_writes.push(e.path.clone())
+        }
+        let mut_deletes = Vec.new<str>()
+        for e in plan.deleted.clone() {
+            mut_deletes.push(e.path.clone())
+        }
+        preflight_rewind(store.clone(), plan.clone())?
+        let head_before = s_load_head(store.clone())?
         return RewindResult {
             target: target_id.clone(),
             dry_run: true,
@@ -653,13 +656,31 @@ pub fn rewind(
     if merge_pending(store.clone())? {
         fail Error.MergeInProgress
     }
-    let pre_info = create_checkpoint_locked(
+    let live = scan_workspace(store.clone(), true)?
+    if manifest_equal(live.manifest.clone(), target_manifest.clone()) {
+        fail Error.AlreadyAtTarget
+    }
+    let plan = bline.snapshot.diff_manifests(live.manifest.clone(), target_manifest.clone())
+    let mut_writes = Vec.new<str>()
+    for e in plan.added.clone() {
+        mut_writes.push(e.path.clone())
+    }
+    for e in plan.modified.clone() {
+        mut_writes.push(e.path.clone())
+    }
+    let mut_deletes = Vec.new<str>()
+    for e in plan.deleted.clone() {
+        mut_deletes.push(e.path.clone())
+    }
+    preflight_rewind(store.clone(), plan.clone())?
+    let pre_info = create_checkpoint_with_scan_locked(
         store.clone(),
         "agent:rewind".clone(),
         "pre-rewind safety".clone(),
         bline.snapshot.CheckpointKind.PreRestore,
+        live.clone(),
+        false,
     )?
-    // Apply target files.
     for e in plan.added.clone() {
         let bytes = s_read_object(store.clone(), e.blob.clone())?
         ensure_parent_dirs(store.clone(), e.path.clone())?

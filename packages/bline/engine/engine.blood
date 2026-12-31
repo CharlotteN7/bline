@@ -798,6 +798,7 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
     let config = s_load_config(store.clone())?
     let limits = config.limits.clone()
     let cache = load_scan_cache(store.clone())
+    let blob_seen = Map.new<str, bool>()
     let entries = Vec.new<bline.snapshot.ManifestEntry>()
     let blobs = Vec.new<BlobBytes>()
     let cache_out = Vec.new<ScanCacheEntry>()
@@ -814,6 +815,7 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
         let top = frames.len() - 1u64
         let frame = frames[top].clone()
         let _dropped = frames.pop() ?? frame.clone()
+        let frame_no_ignore = bline.snapshot.IgnoreMatcher.is_empty(frame.matcher.clone())
         let dir_abs = if frame.dir_rel.len() == 0u64 { store.workspace.clone() } else { ws_path(store.clone(), frame.dir_rel.clone()) }
         let names = fs_list_names(dir_abs)?
         for name in names {
@@ -825,7 +827,7 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
             let st_opt = fs_lstat_opt(abs.clone())
             let .Some(st) = st_opt else { continue }
             if st.kind == .Dir {
-                if bline.snapshot.is_hard_excluded(rel.clone()) || frame.matcher.is_ignored(rel.clone(), true) {
+                if !frame_no_ignore && frame.matcher.is_ignored(rel.clone(), true) {
                     continue
                 }
                 let with_gi = load_dir_gitignore(store.clone(), rel.clone(), frame.matcher.clone())
@@ -835,7 +837,7 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
             } else if st.kind != .File {
                 continue
             } else {
-                if bline.snapshot.is_hard_excluded(rel.clone()) || frame.matcher.is_ignored(rel.clone(), false) {
+                if !frame_no_ignore && frame.matcher.is_ignored(rel.clone(), false) {
                     continue
                 }
                 if st.nlink > 1u64 {
@@ -861,10 +863,8 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
                         if c.size == size && c.executable == exec &&
                             c.mtime_ns == st.modified.ns && c.ctime_ns == st.changed.ns &&
                             bline.snapshot.is_lower_hex(c.blob.clone(), 64u64) {
-                            if s_has_object(store.clone(), c.blob.clone())? {
-                                mut_blob = c.blob.clone()
-                                mut_reused = true
-                            }
+                            mut_blob = c.blob.clone()
+                            mut_reused = true
                         }
                     }
                 }
@@ -874,13 +874,8 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
                         fail Error.LimitExceeded
                     }
                     mut_blob = bline.snapshot.blob_id(bytes)
-                    let mut_known = false
-                    for b in blobs.clone() {
-                        if b.id == mut_blob {
-                            mut_known = true
-                        }
-                    }
-                    if !mut_known {
+                    if blob_seen.lookup(mut_blob.clone()) is .None {
+                        blob_seen.insert(mut_blob.clone(), true)
                         blobs.push(BlobBytes { id: mut_blob.clone(), bytes: bytes.clone() })
                     }
                 }
@@ -917,7 +912,18 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
 priv fn save_scan_cache(store: bline.store.Store, scan: ScanResult) needs { std.sys.Fs } fails { Error } {
     let file = ScanCacheFile { version: 1u64, entries: scan.cache_entries.clone() }
     let text = std.json.encode(file)
-    s_save_scan_cache_text(store, text)?
+    let prev = s_load_scan_cache_text(store.clone()) ?? .None
+    if prev is .Some(p) {
+        if p == text {
+            return
+        }
+    }
+    let bytes: [u8] = text
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(bline.store.Store.cache_path(store), bytes)
+    match res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.IoFailure,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,15 +1058,23 @@ pub fn create_checkpoint_locked(
     message: str,
     requested_kind: bline.snapshot.CheckpointKind,
 ) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let scan = scan_workspace(store.clone(), true)?
+    return create_checkpoint_with_scan_locked(store, actor, message, requested_kind, scan, true)?
+}
+
+pub fn create_checkpoint_with_scan_locked(
+    store: bline.store.Store,
+    actor: str,
+    message: str,
+    requested_kind: bline.snapshot.CheckpointKind,
+    scan: ScanResult,
+    save_cache: bool,
+) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let config = s_load_config(store.clone())?
     verify_actor_message(config.limits.clone(), actor.clone(), message.clone())?
     let identity = s_load_identity(store.clone())?
     let head = s_load_head(store.clone())?
-    if head is .None && requested_kind != bline.snapshot.CheckpointKind.Initial && requested_kind != bline.snapshot.CheckpointKind.Manual && requested_kind != bline.snapshot.CheckpointKind.AutoSync && requested_kind != bline.snapshot.CheckpointKind.AutoWrite {
-        // first checkpoint is always initial regardless of requested kind
-    }
     let effective_kind = if head is .None { bline.snapshot.CheckpointKind.Initial } else { requested_kind }
-    let scan = scan_workspace(store.clone(), true)?
     for b in scan.blobs.clone() {
         if !s_has_object(store.clone(), b.id.clone())? {
             s_write_object(store.clone(), b.id.clone(), b.bytes.clone())?
@@ -1079,7 +1093,9 @@ pub fn create_checkpoint_locked(
     if id.len() == 0u64 {
         fail Error.InvalidSignature
     }
-    save_scan_cache(store, scan.clone())?
+    if save_cache {
+        save_scan_cache(store, scan.clone())?
+    }
     return CheckpointInfo {
         id: id,
         manifest: sc.payload.manifest.clone(),
@@ -1129,9 +1145,6 @@ pub fn status(store: bline.store.Store) -> StatusResult needs { std.sys.Fs } fai
     for e in diff.deleted.clone() {
         deleted.push(e.path.clone())
     }
-    added.sort()
-    modified.sort()
-    deleted.sort()
     let clean = added.len() == 0u64 && modified.len() == 0u64 && deleted.len() == 0u64
     let pending = merge_pending(store)?
     return StatusResult {
@@ -1153,9 +1166,15 @@ pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs
     let head = s_load_head(store.clone())?
     let all_ids = s_list_checkpoint_ids(store.clone())?
     let refs = Vec.new<bline.snapshot.CheckpointRef>()
+    let cps = Vec.new<bline.snapshot.SignedCheckpoint>()
+    let cp_index = Map.new<str, u64>()
+    let mut_ci = 0u64
     for cid in all_ids.clone() {
         let sc = s_read_checkpoint(store.clone(), cid.clone())?
         refs.push(bline.snapshot.CheckpointRef { id: cid.clone(), parents: sc.payload.parents.clone() })
+        cp_index.insert(cid.clone(), mut_ci)
+        cps.push(sc)
+        mut_ci += 1u64
     }
     let line = if head is .Some(h) {
         let lo = bline.snapshot.dag_first_parent_line(refs.clone(), h)
@@ -1174,7 +1193,9 @@ pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs
             break
         }
         let cid = line[mut_i].clone()
-        let sc = s_read_checkpoint(store.clone(), cid.clone())?
+        let ci_opt = cp_index.lookup(cid.clone())
+        let .Some(ci) = ci_opt else { fail Error.CorruptStore }
+        let sc = cps[ci].clone()
         let trust = checkpoint_trust(store.clone(), sc.clone())?
         let m_res = try {
             let m = s_read_manifest(store.clone(), sc.payload.manifest.clone())?

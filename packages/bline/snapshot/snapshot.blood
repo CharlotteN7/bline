@@ -514,6 +514,11 @@ priv fn rule_matches(rule: IgnoreRule, path: str, is_dir: bool) -> bool {
 
 /// True when `path` is hard-excluded, matched by a config glob, or ignored by
 /// the ordered `.gitignore` rules. A nested rule's base limits its scope.
+/// True when the matcher has no globs or gitignore rules.
+pub fn IgnoreMatcher.is_empty(matcher: IgnoreMatcher) -> bool {
+    return matcher.globs.len() == 0u64 && matcher.rules.len() == 0u64
+}
+
 pub fn IgnoreMatcher.is_ignored(matcher: IgnoreMatcher, path: str, is_dir: bool) -> bool {
     if is_hard_excluded(path) {
         return true
