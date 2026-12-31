@@ -345,3 +345,51 @@ test "s6 events: append-only per-lane event queue and events_since cursor" {
         }
     }
 }
+
+@tag("native")
+test "s6 worktree: materializes lane head with shared pointer and prune removes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-s6-wt-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "one\n".clone())?
+        let c = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let _ = lane_create(store.clone(), "lane_wt".clone(), .Some(c.id.clone()), .None)?
+        let wtd = std.r#test.TempDir.with_prefix("bline-s6-wt-out-")?
+        defer wtd.close_quiet()
+        let wt_path = std.path.join(wtd.path().clone(), "checkout".clone())
+        let lane = worktree_create(store.clone(), "lane_wt".clone(), .Some(wt_path.clone()))?
+        assert lane.worktree == .Some(wt_path.clone())
+        let file_path = std.path.join(wt_path.clone(), "a.txt".clone())
+        let text = std.sys.Fs.read_text(file_path.clone())?
+        assert text == "one\n"
+        let ptr = std.sys.Fs.read_text(std.path.join(wt_path.clone(), ".bline".clone()))?
+        assert ptr == std.path.join(root.clone(), ".bline".clone())
+        let dup = try {
+            let _x = worktree_create(store.clone(), "lane_wt".clone(), .None)?
+            true
+        }
+        match dup {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "WorktreeExists",
+        }
+        let listed = worktree_list(store.clone())?
+        assert listed.len() == 1u64
+        let removed = worktree_remove(store.clone(), "lane_wt".clone())?
+        assert removed.worktree is .None
+        assert fs_exists(wt_path.clone())? == false
+        let _ = worktree_create(store.clone(), "lane_wt".clone(), .Some(wt_path.clone()))?
+        let not_prune = try {
+            let _x = lane_remove(store.clone(), "lane_wt".clone(), false)?
+            true
+        }
+        match not_prune {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "LaneNotEmpty",
+        }
+        let _ = lane_remove(store.clone(), "lane_wt".clone(), true)?
+        assert fs_exists(wt_path.clone())? == false
+        assert s_load_lane(store.clone(), "lane_wt".clone())? is .None
+    }
+}
