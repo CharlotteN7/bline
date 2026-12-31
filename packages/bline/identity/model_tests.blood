@@ -329,6 +329,7 @@ priv fn model_payload(rec: IdentityRecord) -> bline.snapshot.CheckpointPayload {
         created_at_ms: 1700000000000u64,
         kind: bline.snapshot.CheckpointKind.Initial,
         lane: "main".clone(),
+        lane_legacy: false,
         manifest: manifest,
         message: "model",
         parents: Vec.new<str>(),

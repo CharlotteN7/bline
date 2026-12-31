@@ -857,6 +857,8 @@ pub struct CheckpointPayload {
     pub created_at_ms: u64,
     pub kind: CheckpointKind,
     pub lane: str,
+    /// True only for decoded pre-S1 payloads whose canonical form omits `lane`.
+    pub lane_legacy: bool,
     pub manifest: str,
     pub message: str,
     pub parents: Vec<str>,
@@ -894,6 +896,24 @@ priv struct SignedWire {
     priv signature: str,
 }
 
+@derive(Eq, Show, std.Json)
+priv struct LegacyPayloadWire {
+    priv actor: str,
+    priv author: AuthorWire,
+    priv created_at_ms: u64,
+    priv kind: str,
+    priv manifest: str,
+    priv message: str,
+    priv parents: Vec<str>,
+    priv version: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LegacySignedWire {
+    priv payload: LegacyPayloadWire,
+    priv signature: str,
+}
+
 priv fn has_nul(s: str) -> bool {
     let i = 0u64
     while i < s.len() {
@@ -926,6 +946,9 @@ pub fn validate_checkpoint_payload(p: CheckpointPayload) -> Option<Error> {
         return .Some(Error.InvalidActor)
     }
     if p.lane.len() == 0u64 || p.lane.len() > 64u64 || has_nul(p.lane) {
+        return .Some(Error.InvalidCheckpoint)
+    }
+    if p.lane_legacy && p.lane != "main" {
         return .Some(Error.InvalidCheckpoint)
     }
     if p.message.len() > MAX_MESSAGE_BYTES {
@@ -994,6 +1017,36 @@ priv fn from_payload_wire(w: PayloadWire) -> CheckpointPayload fails { Error } {
         created_at_ms: w.created_at_ms,
         kind: kind,
         lane: w.lane.clone(),
+        lane_legacy: false,
+        manifest: w.manifest.clone(),
+        message: w.message.clone(),
+        parents: w.parents.clone(),
+        version: w.version,
+    }
+}
+priv fn to_legacy_payload_wire(p: CheckpointPayload) -> LegacyPayloadWire {
+    return LegacyPayloadWire {
+        actor: p.actor.clone(),
+        author: to_author_wire(p.author),
+        created_at_ms: p.created_at_ms,
+        kind: checkpoint_kind_wire(p.kind).clone(),
+        manifest: p.manifest.clone(),
+        message: p.message.clone(),
+        parents: p.parents.clone(),
+        version: p.version,
+    }
+}
+
+priv fn from_legacy_payload_wire(w: LegacyPayloadWire) -> CheckpointPayload fails { Error } {
+    let kind_opt = parse_checkpoint_kind(w.kind)
+    let .Some(kind) = kind_opt else { fail Error.InvalidKind }
+    return CheckpointPayload {
+        actor: w.actor.clone(),
+        author: from_author_wire(w.author),
+        created_at_ms: w.created_at_ms,
+        kind: kind,
+        lane: "main".clone(),
+        lane_legacy: true,
         manifest: w.manifest.clone(),
         message: w.message.clone(),
         parents: w.parents.clone(),
@@ -1001,30 +1054,67 @@ priv fn from_payload_wire(w: PayloadWire) -> CheckpointPayload fails { Error } {
     }
 }
 
+
 /// Canonical JSON of a checkpoint payload (validates first).
 pub fn encode_checkpoint_payload(p: CheckpointPayload) -> str fails { Error } {
     if validate_checkpoint_payload(p.clone()) is .Some(err) {
         fail err
     }
+    if p.lane_legacy {
+        return std.json.encode(to_legacy_payload_wire(p))
+    }
     return std.json.encode(to_payload_wire(p))
 }
 
 /// Decodes canonical payload JSON; rejects non-canonical input.
+priv fn decode_payload_wire_opt(text: str) -> Option<PayloadWire> {
+    let res = try {
+        let wire: PayloadWire = std.json.decode(text)?
+        wire
+    }
+    return match res {
+        .Ok(w) => .Some(w),
+        .Err(_e) => .None,
+    }
+}
+
+priv fn decode_legacy_payload_wire_opt(text: str) -> Option<LegacyPayloadWire> {
+    let res = try {
+        let wire: LegacyPayloadWire = std.json.decode(text)?
+        wire
+    }
+    return match res {
+        .Ok(w) => .Some(w),
+        .Err(_e) => .None,
+    }
+}
+
 pub fn decode_checkpoint_payload(text: str) -> CheckpointPayload fails { Error } {
-    let wire: PayloadWire = try {
-        std.json.decode(text)?
-    } catch {
-        e => { let _shown = std.text.show(e); fail Error.InvalidFormat }
+    let new_opt = decode_payload_wire_opt(text.clone())
+    if new_opt is .Some(wire) {
+        let payload = from_payload_wire(wire)?
+        if validate_checkpoint_payload(payload.clone()) is .Some(err) {
+            fail err
+        }
+        let canonical = encode_checkpoint_payload(payload.clone())?
+        if canonical != text {
+            fail Error.InvalidFormat
+        }
+        return payload
     }
-    let payload = from_payload_wire(wire)?
-    if validate_checkpoint_payload(payload.clone()) is .Some(err) {
-        fail err
+    let legacy_opt = decode_legacy_payload_wire_opt(text.clone())
+    if legacy_opt is .Some(lw) {
+        let payload = from_legacy_payload_wire(lw)?
+        if validate_checkpoint_payload(payload.clone()) is .Some(err) {
+            fail err
+        }
+        let canonical = encode_checkpoint_payload(payload.clone())?
+        if canonical != text {
+            fail Error.InvalidFormat
+        }
+        return payload
     }
-    let canonical = encode_checkpoint_payload(payload.clone())?
-    if canonical != text {
-        fail Error.InvalidFormat
-    }
-    return payload
+    fail Error.InvalidFormat
 }
 
 /// Checkpoint id: BLAKE3("bline.checkpoint.id.v1" || NUL || canonical JSON).
@@ -1049,6 +1139,13 @@ pub fn encode_signed_checkpoint(sc: SignedCheckpoint) -> str fails { Error } {
     if !is_lower_hex(sc.signature, 128u64) {
         fail Error.InvalidSignatureField
     }
+    if sc.payload.lane_legacy {
+        let legacy_wire = LegacySignedWire {
+            payload: to_legacy_payload_wire(sc.payload),
+            signature: sc.signature.clone(),
+        }
+        return std.json.encode(legacy_wire)
+    }
     let wire = SignedWire {
         payload: to_payload_wire(sc.payload),
         signature: sc.signature.clone(),
@@ -1057,22 +1154,56 @@ pub fn encode_signed_checkpoint(sc: SignedCheckpoint) -> str fails { Error } {
 }
 
 /// Decodes canonical signed envelope JSON; rejects non-canonical input.
+priv fn decode_signed_wire_opt(text: str) -> Option<SignedWire> {
+    let res = try {
+        let wire: SignedWire = std.json.decode(text)?
+        wire
+    }
+    return match res {
+        .Ok(w) => .Some(w),
+        .Err(_e) => .None,
+    }
+}
+
+priv fn decode_legacy_signed_wire_opt(text: str) -> Option<LegacySignedWire> {
+    let res = try {
+        let wire: LegacySignedWire = std.json.decode(text)?
+        wire
+    }
+    return match res {
+        .Ok(w) => .Some(w),
+        .Err(_e) => .None,
+    }
+}
+
 pub fn decode_signed_checkpoint(text: str) -> SignedCheckpoint fails { Error } {
-    let wire: SignedWire = try {
-        std.json.decode(text)?
-    } catch {
-        e => { let _shown = std.text.show(e); fail Error.InvalidFormat }
+    let new_opt = decode_signed_wire_opt(text.clone())
+    if new_opt is .Some(wire) {
+        let payload = from_payload_wire(wire.payload)?
+        if validate_checkpoint_payload(payload.clone()) is .Some(err) {
+            fail err
+        }
+        let sc = SignedCheckpoint { payload: payload, signature: wire.signature.clone() }
+        let canonical = encode_signed_checkpoint(sc.clone())?
+        if canonical != text {
+            fail Error.InvalidFormat
+        }
+        return sc
     }
-    let payload = from_payload_wire(wire.payload)?
-    if validate_checkpoint_payload(payload.clone()) is .Some(err) {
-        fail err
+    let legacy_opt = decode_legacy_signed_wire_opt(text.clone())
+    if legacy_opt is .Some(lw) {
+        let payload = from_legacy_payload_wire(lw.payload)?
+        if validate_checkpoint_payload(payload.clone()) is .Some(err) {
+            fail err
+        }
+        let sc = SignedCheckpoint { payload: payload, signature: lw.signature.clone() }
+        let canonical = encode_signed_checkpoint(sc.clone())?
+        if canonical != text {
+            fail Error.InvalidFormat
+        }
+        return sc
     }
-    let sc = SignedCheckpoint { payload: payload, signature: wire.signature.clone() }
-    let canonical = encode_signed_checkpoint(sc.clone())?
-    if canonical != text {
-        fail Error.InvalidFormat
-    }
-    return sc
+    fail Error.InvalidFormat
 }
 
 // ---------------------------------------------------------------------------

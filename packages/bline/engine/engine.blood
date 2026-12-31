@@ -1261,6 +1261,7 @@ pub fn commit_checkpoint_record_lane(
         created_at_ms: created_at_ms,
         kind: kind,
         lane: lane_id.clone(),
+        lane_legacy: false,
     }
     let sc_res = try {
         bline.identity.sign_checkpoint(identity, payload.clone())?

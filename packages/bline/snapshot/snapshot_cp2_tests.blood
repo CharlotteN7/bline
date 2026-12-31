@@ -73,6 +73,7 @@ priv fn payload(actor: str, message: str, kind: CheckpointKind, parents: Vec<str
         created_at_ms: 1790000000000u64,
         kind: kind,
         lane: "main".clone(),
+        lane_legacy: false,
         manifest: manifest_id(m2())?,
         message: message.clone(),
         parents: parents.clone(),
@@ -754,4 +755,45 @@ test "cp2 property: merging against an unchanged side reproduces the changed sid
         }
         true
     }
+}
+
+test "cp2 legacy checkpoint payloads without lane decode and preserve canonical ids and signatures" {
+    let a = author_a()?
+    let mf = manifest_id(m2())?
+    let par = h64("a")
+    let legacy = "{\"actor\":\"agent:test\",\"author\":{\"key_id\":\"".clone()
+    legacy.push(a.key_id.clone())
+    legacy.push("\",\"signing_key\":\"".clone())
+    legacy.push(a.signing_key.clone())
+    legacy.push("\"},\"created_at_ms\":1790000000000,\"kind\":\"manual\",\"manifest\":\"".clone())
+    legacy.push(mf.clone())
+    legacy.push("\",\"message\":\"legacy checkpoint\",\"parents\":[\"".clone())
+    legacy.push(par.clone())
+    legacy.push("\"],\"version\":1}".clone())
+    let decoded = decode_checkpoint_payload(legacy.clone())?
+    assert decoded.lane == "main"
+    assert decoded.lane_legacy
+    assert decoded.actor == "agent:test"
+    assert decoded.message == "legacy checkpoint"
+    assert encode_checkpoint_payload(decoded.clone())? == legacy
+    let id = checkpoint_id(decoded.clone())?
+    assert id.len() == 64u64
+    let sig_bytes = checkpoint_signing_bytes(decoded.clone())?
+    let legacy_b: [u8] = legacy.clone()
+    assert sig_bytes.len() == CHECKPOINT_DOMAIN_SIG.len() + 1u64 + legacy_b.len()
+    let sig = h128("0")
+    let env = "{\"payload\":".clone()
+    env.push(legacy.clone())
+    env.push(",\"signature\":\"".clone())
+    env.push(sig.clone())
+    env.push("\"}".clone())
+    let sc = decode_signed_checkpoint(env.clone())?
+    assert sc.payload.lane == "main"
+    assert sc.payload.lane_legacy
+    assert sc.signature == sig
+    assert encode_signed_checkpoint(sc.clone())? == env
+    assert checkpoint_id(sc.payload.clone())? == id
+    let mut_bad = decoded.clone()
+    mut_bad.lane = "lane_other".clone()
+    assert validate_checkpoint_payload(mut_bad) == .Some(Error.InvalidCheckpoint)
 }
