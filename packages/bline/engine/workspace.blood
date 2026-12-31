@@ -684,12 +684,12 @@ pub fn rewind(
     for e in plan.added.clone() {
         let bytes = s_read_object(store.clone(), e.blob.clone())?
         ensure_parent_dirs(store.clone(), e.path.clone())?
-        atomic_write_mode(ws_path(store.clone(), e.path.clone()), bytes, file_mode_for(e.executable))?
+        atomic_write_mode_nodurable(ws_path(store.clone(), e.path.clone()), bytes, file_mode_for(e.executable))?
     }
     for e in plan.modified.clone() {
         let bytes = s_read_object(store.clone(), e.blob.clone())?
         ensure_parent_dirs(store.clone(), e.path.clone())?
-        atomic_write_mode(ws_path(store.clone(), e.path.clone()), bytes, file_mode_for(e.executable))?
+        atomic_write_mode_nodurable(ws_path(store.clone(), e.path.clone()), bytes, file_mode_for(e.executable))?
     }
     for e in plan.deleted.clone() {
         let abs = ws_path(store.clone(), e.path.clone())

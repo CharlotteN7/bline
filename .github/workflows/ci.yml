@@ -1,0 +1,148 @@
+# Public-repository CI.
+#
+# Runs the full public gate set on Linux x86_64 with the pinned Blood 0.0.26
+# official release toolchain, plus the public-repository hygiene check.
+#
+# This workflow depends only on committed (public) files. Internal artifacts
+# (`openspec/**`, `AGENTS.md`, `docs/*.md`, `docs/evidence/**`) are excluded from
+# the public repository via the local `.git/info/exclude` rules and must never
+# appear here.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned Blood toolchain version. `BLOOD_TOOLCHAIN=local` tells the extracted
+  # raw compiler binary to use its colocated std-store rather than dispatching
+  # through a ~/.blood toolchain-manager layout.
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_TOOLCHAIN: "local"
+
+jobs:
+  ci:
+    name: CI (Linux x86_64, Blood 0.0.26)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26 (official release asset, checksum-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_DIR="$RUNNER_TEMP/blood-$BLOOD_VERSION"
+          mkdir -p "$BLOOD_DIR"
+          ASSET="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL -o "$BLOOD_DIR/$ASSET" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$ASSET"
+          cd "$BLOOD_DIR"
+          # SHA-256 published with the v0.0.26 release (see its SHA256SUMS.txt).
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $ASSET" | sha256sum -c -
+          tar -xzf "$ASSET"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          # Fail loudly on a missing or mismatched toolchain.
+          blood --version
+          blood --version | grep -q '^blood 0\.0\.26 '
+
+      - name: blood check
+        run: blood check
+
+      - name: blood lint
+        run: blood lint
+
+      - name: blood test
+        run: blood test
+
+      - name: blood test (VM, skip native)
+        run: blood test --engine vm --skip-tag native
+
+      - name: blood test docs
+        run: blood test docs
+
+      - name: wasm probe build (wasm32-wasi)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y clang lld
+          CLANG="$(command -v clang || command -v clang-19 || command -v clang-18 || true)"
+          WASM_LD="$(command -v wasm-ld || command -v wasm-ld-19 || command -v wasm-ld-18 || true)"
+          if [ -z "$CLANG" ] || [ -z "$WASM_LD" ]; then
+            echo "clang or wasm-ld not found; cannot build the wasm probe" >&2
+            exit 1
+          fi
+          BLOOD_CC="$CLANG" BLOOD_WASM_LD="$WASM_LD" \
+            blood build bline_wasm_probe.main --target wasm32-wasi \
+            -o "$RUNNER_TEMP/bline_wasm_probe.wasm"
+          test -s "$RUNNER_TEMP/bline_wasm_probe.wasm"
+          MAGIC="$(head -c 4 "$RUNNER_TEMP/bline_wasm_probe.wasm" | od -An -tx1 | tr -d ' \n')"
+          if [ "$MAGIC" != "0061736d" ]; then
+            echo "wasm probe output is not a wasm module (magic $MAGIC)" >&2
+            exit 1
+          fi
+          echo "wasm probe built: $(stat -c%s "$RUNNER_TEMP/bline_wasm_probe.wasm") bytes"
+
+      - name: Public repository hygiene check
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          tracked="$(git ls-files)"
+
+          check_forbidden() {
+            local pattern="$1"
+            local matches
+            matches="$(printf '%s\n' "$tracked" | grep -E "$pattern" || true)"
+            if [ -n "$matches" ]; then
+              echo "FAIL: forbidden tracked path matched '$pattern':"
+              printf '%s\n' "$matches"
+              fail=1
+            fi
+          }
+
+          # Internal planning/assurance artifacts must never be tracked.
+          check_forbidden '(^|/)openspec/'
+          check_forbidden '(^|/)AGENTS\.md$'
+          check_forbidden '(^|/)docs/evidence/'
+          check_forbidden '(^|/)docs/[^/]+\.md$'
+          check_forbidden '(^|/)workloads/'
+
+          # No private/secret fixture files may be tracked.
+          check_forbidden '(^|/)\.bline/'
+          check_forbidden '(^|/)\.env($|\.)'
+          check_forbidden '\.(pem|key|p12|pfx|jks)$'
+          check_forbidden '(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.|$)'
+
+          # No tracked file may contain a real private key (PEM / OpenSSH).
+          # Detector unit tests contain intentionally fake PEM bodies (placeholder
+          # base64) inside *_tests.blood; those are excluded from this scan.
+          if git grep -I -l -E -e '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' \
+              -- ':(exclude)*_tests.blood' ':(exclude)*_test.blood' >/dev/null; then
+            echo "FAIL: tracked file(s) contain a private key:"
+            git grep -I -l -E -e '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' \
+              -- ':(exclude)*_tests.blood' ':(exclude)*_test.blood'
+            fail=1
+          fi
+
+          # The public README must not link to internal artifacts.
+          if grep -nE 'openspec/|docs/(FORMAL|COMPAT|COMPARISON|BENCHMARKS|research|evidence)' README.md; then
+            echo "FAIL: README.md links to internal artifacts"
+            fail=1
+          fi
+
+          if [ "$fail" -ne 0 ]; then
+            echo "Public repository hygiene check FAILED"
+            exit 1
+          fi
+          echo "Public repository hygiene check PASSED"

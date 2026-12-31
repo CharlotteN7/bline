@@ -1,0 +1,244 @@
+namespace bline_bench;
+
+// ---------------------------------------------------------------------------
+// Pure report building for the git-parity benchmark: latency statistics,
+// ratio/threshold evaluation, and JSON + Markdown rendering. caps: [].
+// ---------------------------------------------------------------------------
+
+pub const HOT_WORKFLOWS: u64 = 3u64
+
+/// Pinned Blood toolchain version (from workspace.blood).
+pub const BLOOD_TOOLCHAIN: str = "0.0.26"
+
+/// Per-workflow measured result. Medians/p95 are in milliseconds.
+@derive(std.Json)
+pub struct WorkflowResult {
+    pub workflow: str,
+    pub git_median_ms: f64,
+    pub git_p95_ms: f64,
+    pub bline_median_ms: f64,
+    pub bline_p95_ms: f64,
+    pub ratio_median: f64,
+    pub ratio_p95: f64,
+    pub median_le_git: bool,
+}
+
+/// Acceptance flags derived from the measured medians.
+@derive(Copy, std.Json)
+pub struct Acceptance {
+    pub all_median_le_git: bool,
+    pub hot_paths_strictly_faster: bool,
+    pub gate_passed: bool,
+}
+
+/// Full machine-readable report.
+@derive(std.Json)
+pub struct BenchReport {
+    pub harness: str,
+    pub date_utc: str,
+    pub host: str,
+    pub seed: u64,
+    pub corpus_files: u64,
+    pub text_files: u64,
+    pub binary_files: u64,
+    pub corpus_hash: str,
+    pub git_version: str,
+    pub blood_version: str,
+    pub bline_version: str,
+    pub bline_bin: str,
+    pub bline_measurement: str,
+    pub git_commands: Vec<str>,
+    pub bline_commands: Vec<str>,
+    pub warmups: u64,
+    pub iterations: u64,
+    pub workflows: Vec<WorkflowResult>,
+    pub acceptance: Acceptance,
+}
+
+/// Converts a nanosecond duration to milliseconds (f64).
+pub fn ns_to_ms(ns: u64) -> f64 {
+    return ns.to_f64() / 1000000.0
+}
+
+/// Median latency in nanoseconds. Empty input yields 0.
+pub fn median_ns(samples: Vec<u64>) -> u64 {
+    let n = samples.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let s = samples.clone()
+    s.sort()
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        return s[mid]
+    }
+    return (s[mid - 1u64] + s[mid]) / 2u64
+}
+
+/// p95 latency in nanoseconds using the nearest-rank method:
+/// index = ceil(0.95 * n) - 1. Empty input yields 0.
+pub fn p95_ns(samples: Vec<u64>) -> u64 {
+    let n = samples.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let s = samples.clone()
+    s.sort()
+    let rank = (n * 19u64 + 19u64) / 20u64
+    let idx = rank
+    if idx == 0u64 {
+        idx = 1u64
+    }
+    if idx > n {
+        idx = n
+    }
+    return s[idx - 1u64]
+}
+
+/// Ratio `bline / git` (f64). A zero git time yields 0 to avoid NaN.
+pub fn ratio(bline_ns: u64, git_ns: u64) -> f64 {
+    if git_ns == 0u64 {
+        return 0.0
+    }
+    return bline_ns.to_f64() / git_ns.to_f64()
+}
+
+/// Rounds a f64 to exactly three decimal places as text (e.g. `1.541`).
+pub fn fmt_f64_3(x: f64) -> str {
+    let scaled = std.f64.round(x * 1000.0)
+    let u = scaled.to_u64()
+    let whole = u / 1000u64
+    let frac = u % 1000u64
+    let s = std.text.show(whole)
+    s.push(".")
+    if frac < 100u64 {
+        s.push("0")
+    }
+    if frac < 10u64 {
+        s.push("0")
+    }
+    s.push(std.text.show(frac))
+    return s
+}
+
+/// Builds a WorkflowResult from raw nanosecond samples for both systems.
+pub fn workflow_result(name: str, git: Vec<u64>, bline: Vec<u64>) -> WorkflowResult {
+    let gm = median_ns(git.clone())
+    let gp = p95_ns(git.clone())
+    let bm = median_ns(bline.clone())
+    let bp = p95_ns(bline.clone())
+    return WorkflowResult {
+        workflow: name.clone(),
+        git_median_ms: ns_to_ms(gm),
+        git_p95_ms: ns_to_ms(gp),
+        bline_median_ms: ns_to_ms(bm),
+        bline_p95_ms: ns_to_ms(bp),
+        ratio_median: ratio(bm, gm),
+        ratio_p95: ratio(bp, gp),
+        median_le_git: bm <= gm,
+    }
+}
+
+/// Evaluates the acceptance gates over a list of workflow results.
+pub fn evaluate(rows: Vec<WorkflowResult>) -> Acceptance {
+    let all_median_le_git = true
+    let hot_strictly_faster = true
+    for r in rows.clone() {
+        if !r.median_le_git {
+            all_median_le_git = false
+        }
+        let is_hot = r.workflow == "status_clean" || r.workflow == "status_dirty" || r.workflow == "checkpoint"
+        if is_hot && r.bline_median_ms >= r.git_median_ms {
+            hot_strictly_faster = false
+        }
+    }
+    return Acceptance {
+        all_median_le_git: all_median_le_git,
+        hot_paths_strictly_faster: hot_strictly_faster,
+        gate_passed: all_median_le_git && hot_strictly_faster,
+    }
+}
+
+priv fn pass_fail(b: bool) -> str {
+    if b {
+        return "PASS"
+    }
+    return "FAIL"
+}
+
+/// Renders the report as a Markdown string.
+pub fn markdown(r: BenchReport) -> str {
+    let s = "# Git-Parity Benchmark\n\n"
+    s.push("- Harness: ")
+    s.push(r.harness.clone())
+    s.push("\n")
+    s.push("- Date (UTC): ")
+    s.push(r.date_utc.clone())
+    s.push("\n")
+    s.push("- Host: ")
+    s.push(r.host.clone())
+    s.push("\n")
+    s.push("- Seed: ")
+    s.push(std.text.show(r.seed))
+    s.push("\n")
+    s.push("- Corpus: ")
+    s.push(std.text.show(r.corpus_files))
+    s.push(" files (")
+    s.push(std.text.show(r.text_files))
+    s.push(" text + ")
+    s.push(std.text.show(r.binary_files))
+    s.push(" binary), hash ")
+    s.push(r.corpus_hash.clone())
+    s.push("\n")
+    s.push("- Git: ")
+    s.push(r.git_version.clone())
+    s.push("\n")
+    s.push("- Blood toolchain: ")
+    s.push(r.blood_version.clone())
+    s.push("\n")
+    s.push("- Bline: ")
+    s.push(r.bline_version.clone())
+    s.push(" (")
+    s.push(r.bline_bin.clone())
+    s.push(")\n")
+    s.push("- Bline measured via: ")
+    s.push(r.bline_measurement.clone())
+    s.push("\n")
+    s.push("- Warmups: ")
+    s.push(std.text.show(r.warmups))
+    s.push("; measured iterations: ")
+    s.push(std.text.show(r.iterations))
+    s.push("\n\n")
+
+    s.push("## Results (ms per operation; lower is better)\n\n")
+    s.push("| Workflow | Git median | Git p95 | Bline median | Bline p95 | Bline/Git median | Median <= Git? |\n")
+    s.push("| --- | ---: | ---: | ---: | ---: | ---: | --- |\n")
+    for w in r.workflows.clone() {
+        s.push("| ")
+        s.push(w.workflow.clone())
+        s.push(" | ")
+        s.push(fmt_f64_3(w.git_median_ms))
+        s.push(" | ")
+        s.push(fmt_f64_3(w.git_p95_ms))
+        s.push(" | ")
+        s.push(fmt_f64_3(w.bline_median_ms))
+        s.push(" | ")
+        s.push(fmt_f64_3(w.bline_p95_ms))
+        s.push(" | ")
+        s.push(fmt_f64_3(w.ratio_median))
+        s.push("x | ")
+        s.push(pass_fail(w.median_le_git))
+        s.push(" |\n")
+    }
+    s.push("\n## Acceptance\n\n")
+    s.push("- all_median_le_git: ")
+    s.push(pass_fail(r.acceptance.all_median_le_git))
+    s.push("\n")
+    s.push("- hot_paths_strictly_faster: ")
+    s.push(pass_fail(r.acceptance.hot_paths_strictly_faster))
+    s.push("\n")
+    s.push("- gate_passed: ")
+    s.push(pass_fail(r.acceptance.gate_passed))
+    s.push("\n")
+    return s
+}

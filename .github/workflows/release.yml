@@ -1,0 +1,257 @@
+# Native release pipeline.
+#
+# Triggered by version tags (`v*`) and manual `workflow_dispatch`.
+#
+# - Version tags: build the four native artifacts AND publish a GitHub Release
+#   with the archives plus a combined SHA256SUMS.txt.
+# - Manual dispatch: dry run only. Archives and SHA256SUMS.txt are uploaded as
+#   workflow artifacts; no GitHub Release and no tag are created.
+#
+# Matrix (native runners only, pinned Blood 0.0.26 official toolchain assets):
+#   ubuntu-latest    -> linux-x86_64
+#   ubuntu-24.04-arm -> linux-arm64
+#   macos-15         -> macos-arm64   (Apple Silicon; Blood README requires macOS 15+)
+#   windows-latest   -> windows-x86_64
+#
+# macOS x86_64 is UNAVAILABLE: no official Blood 0.0.26 macos-x86_64 toolchain
+# asset is published, and cross-compilation is not a substitute for a native
+# build. See README.md and the CI/release notes.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_TOOLCHAIN: "local"
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os: linux
+            arch: x86_64
+            asset: blood-0.0.26-linux-x86_64.tar.gz
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            exe: bline
+            format: tar.gz
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+            asset: blood-0.0.26-linux-arm64.tar.gz
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            exe: bline
+            format: tar.gz
+          - runner: macos-15
+            os: macos
+            arch: arm64
+            asset: blood-0.0.26-macos-arm64.tar.gz
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+            exe: bline
+            format: tar.gz
+          - runner: windows-latest
+            os: windows
+            arch: x86_64
+            asset: blood-0.0.26-windows-x86_64.zip
+            sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+            exe: bline.exe
+            format: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26 (Unix)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_DIR="$RUNNER_TEMP/blood-$BLOOD_VERSION"
+          mkdir -p "$BLOOD_DIR"
+          cd "$BLOOD_DIR"
+          curl -fsSL -o "${{ matrix.asset }}" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/${{ matrix.asset }}"
+          # Linux has sha256sum; macOS has shasum. Both read "<digest>  <file>".
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  ${{ matrix.asset }}" | sha256sum -c -
+          elif command -v shasum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  ${{ matrix.asset }}" | shasum -a 256 -c -
+          else
+            echo "no SHA-256 tool available on this runner" >&2
+            exit 1
+          fi
+          tar -xzf "${{ matrix.asset }}"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          # Fail loudly on a missing or mismatched toolchain.
+          blood --version
+          blood --version | grep -q '^blood 0\.0\.26 '
+
+      - name: Install Blood 0.0.26 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP "blood-$env:BLOOD_VERSION"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $dir "${{ matrix.asset }}"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/${{ matrix.asset }}" -OutFile $archive
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLower()
+          if ($hash -ne "${{ matrix.sha256 }}") {
+            throw "checksum mismatch for ${{ matrix.asset }}: got $hash, want ${{ matrix.sha256 }}"
+          }
+          Expand-Archive -Path $archive -DestinationPath $dir
+          # Zip layout: bin/blood.exe with std-store at share/blood/std-store
+          # (blood.exe probes "..\share\blood\std-store" relative to itself).
+          $blood = Get-ChildItem -Path $dir -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $blood) { throw "blood.exe not found in archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $blood.Directory.FullName
+          $v = & blood.exe --version
+          Write-Output $v
+          if ($v -notmatch '^blood 0\.0\.26 ') { throw "unexpected blood version: $v" }
+
+      - name: blood check
+        run: blood check
+
+      - name: Build bline app (Unix, release)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST"
+          blood build bline.main --release -o "$DIST/${{ matrix.exe }}"
+          ls -la "$DIST"
+
+      - name: Build bline app (Windows, release)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          blood build bline.main --release -o (Join-Path $dist "${{ matrix.exe }}")
+          Get-ChildItem $dist | Select-Object Name, Length
+
+      - name: Smoke test bline --version (Unix)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/dist/${{ matrix.exe }}" --version
+          "$RUNNER_TEMP/dist/${{ matrix.exe }}" --version | grep -E '^bline [0-9]+\.[0-9]+\.[0-9]+'
+
+      - name: Smoke test bline --version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bline = Join-Path $env:RUNNER_TEMP "dist/${{ matrix.exe }}"
+          $v = & $bline --version
+          Write-Output $v
+          if ($v -notmatch '^bline [0-9]+\.[0-9]+\.[0-9]+') { throw "unexpected bline version: $v" }
+
+      - name: Package archive (Unix)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0"
+          fi
+          STAGE="$RUNNER_TEMP/stage"
+          mkdir -p "$STAGE"
+          cp "$RUNNER_TEMP/dist/${{ matrix.exe }}" "$STAGE/${{ matrix.exe }}"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          ARCHIVE="bline-v${VERSION}-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.format }}"
+          tar -czf "$RUNNER_TEMP/$ARCHIVE" -C "$STAGE" \
+            "${{ matrix.exe }}" README.md LICENSE-MIT LICENSE-APACHE
+          ls -la "$RUNNER_TEMP/$ARCHIVE"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $version = '0.0.0'
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Path (Join-Path $env:RUNNER_TEMP "dist/${{ matrix.exe }}") -Destination $stage
+          Copy-Item -Path 'README.md','LICENSE-MIT','LICENSE-APACHE' -Destination $stage
+          $archiveName = "bline-v${version}-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.format }}"
+          $archivePath = Join-Path $env:RUNNER_TEMP $archiveName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archivePath
+          Get-Item $archivePath | Select-Object FullName, Length
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bline-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/bline-v*.tar.gz
+            ${{ runner.temp }}/bline-v*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release (tags only)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum bline-v*.tar.gz bline-v*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify checksums before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bline-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create GitHub Release (tags only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --generate-notes \
+            dist/bline-v*.tar.gz dist/bline-v*.zip dist/SHA256SUMS.txt

@@ -145,6 +145,10 @@ pub fn Store.cache_path(store: Store) -> str {
     return std.path.join(Store.bline_dir(store), "scan_cache.json")
 }
 
+pub fn Store.object_index_path(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "objects.index")
+}
+
 pub fn Store.lock_path(store: Store) -> str {
     return std.path.join(Store.bline_dir(store), "lock")
 }
@@ -254,8 +258,12 @@ pub fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     return out
 }
 
-/// Atomic owner-only file write via temp file + durable rename.
-pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+/// Atomic owner-only file write via temp file + rename. When `durable` is true
+/// the file is fsynced before the rename completes (crash-safe durability);
+/// otherwise only an atomic rename is performed (the result is visible
+/// atomically but not fsynced). Content-addressed objects are re-verified on
+/// read, so the non-durable path is used only for regenerable objects.
+priv fn atomic_write_inner(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { Error } {
     let create_res: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, FILE_MODE)
     let af: std.sys.AtomicFile = match create_res {
         .Ok(f) => f,
@@ -269,11 +277,28 @@ pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error }
             fail io_fail()
         },
     }
-    let commit_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)
-    match commit_res {
+    if durable {
+        let commit_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)
+        match commit_res {
+            .Ok(_) => return,
+            .Err(_e) => fail io_fail(),
+        }
+    }
+    let commit_res2: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit(move af)
+    match commit_res2 {
         .Ok(_) => return,
         .Err(_e) => fail io_fail(),
     }
+}
+
+/// Atomic owner-only file write via temp file + durable rename (fsync).
+pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    atomic_write_inner(path, bytes, true)?
+}
+
+/// Atomic owner-only file write via temp file + rename without fsync.
+pub fn atomic_write_nodurable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    atomic_write_inner(path, bytes, false)?
 }
 
 pub fn atomic_write_string(path: str, text: str) needs { std.sys.Fs } fails { Error } {
@@ -362,6 +387,7 @@ pub fn init_store(workspace: str) -> Store needs { std.sys.Fs, std.sys.Random } 
     atomic_write_string(Store.trust_path(store), trust_json)?
     let remotes_json = std.json.encode(RemotesFile { version: STORE_VERSION, remotes: Vec.new<RemoteConfig>() })
     atomic_write_string(Store.remotes_path(store), remotes_json)?
+    atomic_write_string(Store.object_index_path(store), "")?
     return store
 }
 
@@ -425,6 +451,89 @@ pub fn Store.has_object(store: Store, id: str) -> bool needs { std.sys.Fs } fail
     return exists_check(object_path(store, id))?
 }
 
+/// Returns true when the store's disposable object index is present. Fresh
+/// stores carry `.bline/objects.index`; stores created before the index existed
+/// fall back to walking the shard directories.
+priv fn object_index_exists(store: Store) -> bool needs { std.sys.Fs } fails { Error } {
+    return exists_check(Store.object_index_path(store))?
+}
+
+/// Appends a newly written object id to the disposable object index when that
+/// index exists. Index write failures are ignored: the index is an
+/// optimization and scan cache reuse still verifies metadata and object ids.
+priv fn append_object_index(store: Store, id: str) needs { std.sys.Fs } fails { Error } {
+    if !object_index_exists(store.clone())? {
+        return
+    }
+    let res = try {
+        let fd = std.sys.Fs.open(Store.object_index_path(store.clone()), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let line = id.clone()
+        line.push("\n")
+        let bytes: [u8] = line
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(_e) => (),
+    }
+}
+
+/// Builds a membership map of content-addressed object ids currently present
+/// in the store. Fresh stores maintain `.bline/objects.index` by appending
+/// every committed object id; if the index is absent (older store or removed
+/// disposable file), walks the two-level object fan-out once. Missing objects
+/// directories yield an empty map (fail-safe cache bypass).
+pub fn Store.object_presence(store: Store) -> Map<str, bool> needs { std.sys.Fs } fails { Error } {
+    let out = Map.new<str, bool>()
+    let index_path = Store.object_index_path(store.clone())
+    if exists_check(index_path.clone())? {
+        let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(index_path)
+        let bytes = match read_res {
+            .Ok(v) => v,
+            .Err(_e) => return out,
+        }
+        let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+        let text = match text_res {
+            .Ok(v) => v,
+            .Err(_e) => return out,
+        }
+        let lines = std.text.split(text, "\n".clone())
+        for line in lines {
+            if line.len() == 64u64 && bline.snapshot.is_lower_hex(line.clone(), 64u64) {
+                out.insert(line.clone(), true)
+            }
+        }
+        return out
+    }
+    let objects_dir = std.path.join(Store.bline_dir(store), "objects")
+    let shard_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(objects_dir.clone())
+    let shards = match shard_res {
+        .Ok(v) => v,
+        .Err(_e) => return out,
+    }
+    for shard_entry in shards {
+        let shard = shard_entry.name.clone()
+        if shard.len() != 2u64 {
+            continue
+        }
+        let shard_dir = std.path.join(objects_dir.clone(), shard.clone())
+        let name_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(shard_dir)
+        let names = match name_res {
+            .Ok(v) => v,
+            .Err(_e) => Vec.new<std.sys.DirEntry>(),
+        }
+        for entry in names {
+            let id = shard.clone()
+            id.push(entry.name.clone())
+            if id.len() == 64u64 {
+                out.insert(id, true)
+            }
+        }
+    }
+    return out
+}
+
 pub fn Store.read_object(store: Store, id: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     if !bline.snapshot.is_lower_hex(id, 64u64) {
         fail Error.CorruptStore
@@ -441,9 +550,7 @@ pub fn Store.read_object(store: Store, id: str) -> Vec<u8> needs { std.sys.Fs } 
     return bytes
 }
 
-/// Writes an immutable content-addressed object. Never overwrites an existing
-/// object; an existing object must verify to the same id.
-pub fn Store.write_object(store: Store, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+priv fn write_object_inner(store: Store, id: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { Error } {
     if !bline.snapshot.is_lower_hex(id, 64u64) {
         fail Error.InvalidArgument
     }
@@ -461,7 +568,26 @@ pub fn Store.write_object(store: Store, id: str, bytes: [u8]) needs { std.sys.Fs
         return
     }
     ensure_dir(object_shard(store, id))?
-    atomic_write(path, bytes)?
+    if durable {
+        atomic_write(path, bytes)?
+    } else {
+        atomic_write_nodurable(path, bytes)?
+    }
+    append_object_index(store.clone(), id.clone())?
+}
+
+/// Writes an immutable content-addressed object (durable). Never overwrites an
+/// existing object; an existing object must verify to the same id.
+pub fn Store.write_object(store: Store, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    write_object_inner(store, id, bytes, true)?
+}
+
+/// Writes an immutable content-addressed object with an atomic rename but no
+/// fsync. Content is re-verified on read, so this is safe for regenerable
+/// objects (e.g. blobs just hashed from the live workspace during a
+/// checkpoint). Checkpoints, manifests, and the head ref remain durable.
+pub fn Store.write_object_nodurable(store: Store, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    write_object_inner(store, id, bytes, false)?
 }
 
 pub fn Store.write_blob(store: Store, bytes: [u8]) needs { std.sys.Fs } fails { Error } {

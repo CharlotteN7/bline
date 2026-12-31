@@ -1,0 +1,210 @@
+namespace bline_bench;
+
+// ---------------------------------------------------------------------------
+// Deterministic corpus generation for the git-parity benchmark.
+//
+// This module is pure (caps: []) so the corpus generator and content hash can
+// be tested in the VM. The generator emits a list of (relative-path, bytes)
+// entries for a fixed file count, split 4:1 between text and binary files,
+// from a seeded splitmix64 stream. The same seed always yields byte-identical
+// entries and the same corpus hash.
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_SEED: u64 = 0x9E3779B97F4A7C15
+pub const DEFAULT_FILES: u64 = 2000u64
+// One in every BINARY_EVERY generated files is binary (20%).
+pub const BINARY_EVERY: u64 = 5u64
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub path: str,
+    pub content: Vec<u8>,
+    pub binary: bool,
+}
+
+/// splitmix64: a small, pure, deterministic PRNG (public domain algorithm).
+/// Arithmetic wraps (standard for splitmix64); no checked-overflow traps.
+priv fn mix(x: u64) -> u64 {
+    let y = x.wrapping_add(0x9E3779B97F4A7C15)
+    let z = (y ^ (y >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9)
+    let w = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EB)
+    return w ^ (w >> 31u64)
+}
+
+/// Zero-pads `n` to at least two decimal digits.
+pub fn pad2(n: u64) -> str {
+    let s = std.text.show(n)
+    if s.len() == 1u64 {
+        let out = "0"
+        out.push(s)
+        return out
+    }
+    return s
+}
+
+/// Zero-pads `n` to at least four decimal digits.
+pub fn pad4(n: u64) -> str {
+    let s = std.text.show(n)
+    let out = ""
+    let i = s.len()
+    while i < 4u64 {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(s)
+    return out
+}
+
+/// Relative path of the `i`-th text file: `src/dNN/fileNNNN.txt`.
+pub fn text_path(i: u64) -> str {
+    let dir = i / 80u64
+    let s = "src/d"
+    s.push(pad2(dir))
+    s.push("/file")
+    s.push(pad4(i))
+    s.push(".txt")
+    return s
+}
+
+/// Relative path of the `i`-th binary file: `bin/dNN/fileNNNN.bin`.
+pub fn binary_path(i: u64) -> str {
+    let dir = i / 50u64
+    let s = "bin/d"
+    s.push(pad2(dir))
+    s.push("/file")
+    s.push(pad4(i))
+    s.push(".bin")
+    return s
+}
+
+/// Deterministic UTF-8 text content for the `i`-th text file.
+pub fn text_content(i: u64) -> Vec<u8> {
+    let s = "line one "
+    s.push(std.text.show(i))
+    s.push("\n")
+    let two = i * 2u64
+    s.push("line two ")
+    s.push(std.text.show(two))
+    s.push("\n")
+    s.push("value = ")
+    s.push(std.text.show(i))
+    s.push("\n")
+    s.push("fixture index ")
+    s.push(std.text.show(i))
+    s.push("\n")
+    return std.bytes.of_str(s)
+}
+
+/// Deterministic pseudo-random binary content for the `i`-th binary file.
+/// Length varies with `i` (512..1472 bytes, always a multiple of 8). The first
+/// byte is forced to NUL so the content is never valid UTF-8.
+priv fn binary_content(seed: u64, i: u64) -> Vec<u8> {
+    let len = 512u64 + (i % 16u64) * 64u64
+    let out = Vec.new<u8>()
+    let s = mix(seed)
+    let n = 0u64
+    while n < len {
+        s = mix(s)
+        out.push((s & 0xFFu64).to_u8())
+        out.push(((s >> 8u64) & 0xFFu64).to_u8())
+        out.push(((s >> 16u64) & 0xFFu64).to_u8())
+        out.push(((s >> 24u64) & 0xFFu64).to_u8())
+        out.push(((s >> 32u64) & 0xFFu64).to_u8())
+        out.push(((s >> 40u64) & 0xFFu64).to_u8())
+        out.push(((s >> 48u64) & 0xFFu64).to_u8())
+        out.push(((s >> 56u64) & 0xFFu64).to_u8())
+        n += 8u64
+    }
+    out[0u64] = 0u8
+    return out
+}
+
+/// Generates `total` deterministic entries from `seed`. Text files are laid
+/// out in `src/dNN/`, binary files in `bin/dNN/`, interleaved so that every
+/// fifth generated file (0-based index 4, 9, 14, ...) is binary.
+pub fn generate(seed: u64, total: u64) -> Vec<Entry> {
+    let entries = Vec.new<Entry>()
+    let state = seed
+    let text_idx = 0u64
+    let bin_idx = 0u64
+    let i = 0u64
+    while i < total {
+        state = mix(state)
+        let r = state
+        let is_binary = (i % BINARY_EVERY) == (BINARY_EVERY - 1u64)
+        if is_binary {
+            entries.push(Entry { path: binary_path(bin_idx), content: binary_content(r, bin_idx), binary: true })
+            bin_idx += 1u64
+        } else {
+            entries.push(Entry { path: text_path(text_idx), content: text_content(text_idx), binary: false })
+            text_idx += 1u64
+        }
+        i += 1u64
+    }
+    return entries
+}
+
+/// Number of text files in a `total`-file corpus.
+pub fn text_count(total: u64) -> u64 {
+    return total - binary_count(total)
+}
+
+/// Number of binary files in a `total`-file corpus.
+pub fn binary_count(total: u64) -> u64 {
+    return total / BINARY_EVERY
+}
+
+/// Content hash of the corpus: BLAKE3 over the canonical `path NUL content NUL`
+/// concatenation, hex-encoded. Deterministic given the same entries.
+pub fn corpus_hash(entries: Vec<Entry>) -> str {
+    let buf = Vec.new<u8>()
+    for e in entries {
+        let pb = std.bytes.of_str(e.path)
+        let i = 0u64
+        while i < pb.len() {
+            buf.push(pb[i])
+            i += 1u64
+        }
+        buf.push(0u8)
+        let j = 0u64
+        while j < e.content.len() {
+            buf.push(e.content[j])
+            j += 1u64
+        }
+        buf.push(0u8)
+    }
+    return std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}
+
+/// Path modified to make a workspace "dirty" for the status/diff/checkpoint/
+/// rewind workflows. Always the first text file.
+pub fn dirty_path() -> str {
+    return "src/d00/file0000.txt"
+}
+
+/// Deterministic content written to `dirty_path()`; differs from the generated
+/// baseline content of that file by a trailing marker line.
+pub fn dirty_content() -> Vec<u8> {
+    return std.bytes.of_str("line one 0\nline two 0\nvalue = 0\nfixture index 0\nDIRTY\n")
+}
+
+/// Path modified for the `k`-th history entry (used only to give the `log`
+/// workflow a small amount of history).
+pub fn history_path(k: u64) -> str {
+    return text_path(k)
+}
+
+/// Deterministic content for the `k`-th history entry: baseline content plus a
+/// `history <k>` marker line.
+pub fn history_content(k: u64) -> Vec<u8> {
+    let s = text_content(k)
+    let hdr = std.bytes.of_str("history ")
+    hdr.push_u64(k)
+    hdr.push(10u8)
+    let i = 0u64
+    while i < hdr.len() {
+        s.push(hdr[i])
+        i += 1u64
+    }
+    return s
+}

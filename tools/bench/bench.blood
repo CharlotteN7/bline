@@ -1,10 +1,730 @@
-namespace bline_bench
+namespace bline_bench;
 
-/// CP0 benchmark harness skeleton; full git-parity harness arrives in CP6.
-pub fn main() -> u8 {
-    if bline.engine.core_ready() && bline.mcp.core_ready() {
-        0u8
+// ---------------------------------------------------------------------------
+// Pure-Blood git-parity benchmark harness (CP6, design D11/D13).
+//
+// Generates a deterministic corpus (text + binary), runs equivalent git and
+// bline workflows natively via std.sys.Process, and emits median/p95 latency
+// and git/bline ratios as JSON + Markdown.
+//
+// Bline is measured through the agent CLI mirror (`bline agent <tool> --root
+// DIR`, one JSON request per process). A persistent MCP stdio client was NOT
+// implemented here: process-per-call CLI is the documented, bounded deviation
+// from the "persistent warm MCP" ideal (see README.md). Each timed bline
+// operation therefore includes process startup + JSON stdin/stdout, exactly
+// like the git CLI baseline.
+//
+// The corpus is written to disk once; each git/bline workspace is populated by
+// copying it with the host `cp -a` (a scratch-directory concern, outside the
+// timed region). Mutating workflows (checkpoint/rewind) reset the bline
+// workspace to a warm snapshot of its baseline so measured iterations run
+// against an identical, warm starting state rather than re-hashing all 2,000
+// files on every iteration.
+//
+// Exit codes: 0 = thresholds met; 1 = run completed but a threshold/tool
+// failed; 2 = usage error; 3 = missing git or bline baseline.
+// ---------------------------------------------------------------------------
+
+const LOG_HISTORY: u64 = 5u64
+const DEFAULT_WARMUPS: u64 = 3u64
+const DEFAULT_ITERATIONS: u64 = 15u64
+
+priv struct Run {
+    ns: u64,
+    ok: bool,
+    stderr: str,
+}
+
+priv struct Config {
+    files: u64,
+    seed: u64,
+    warmups: u64,
+    iterations: u64,
+    bin: str,
+    workdir: str,
+}
+
+// ---------------------------------------------------------------------------
+// Argument / environment parsing
+// ---------------------------------------------------------------------------
+
+priv fn flag(args: Vec<str>, name: str) -> Option<str> {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn flag_present(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn opt_u64(args: Vec<str>, name: str, default: u64) -> u64 {
+    let v = flag(args, name)
+    match v {
+        .None => default,
+        .Some(s) => {
+            let n: u64 = try { std.text.parse_u64(s)? } catch {
+                std.Malformed { .. } => default,
+                std.Overflow { .. } => default,
+            }
+            n
+        },
+    }
+}
+
+priv fn find_bin(flag_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let cand = if flag_opt is .Some(b) {
+        b.clone()
     } else {
-        1u8
+        let env = std.sys.Env.var("BLINE_BIN".clone())
+        if env is .Some(b) {
+            b.clone()
+        } else {
+            let prod = "workloads/bin/bline_prod".clone()
+            let prod_res = try { std.sys.Fs.exists(prod.clone())? }
+            let prod_exists = match prod_res {
+                .Ok(b) => b,
+                .Err(_e) => false,
+            }
+            if prod_exists {
+                prod
+            } else {
+                "workloads/bin/bline".clone()
+            }
+        }
+    }
+    // Resolve to an absolute path (the default candidates are repo-relative).
+    let abs_res = try { std.sys.Fs.resolve(cand.clone())? }
+    return match abs_res {
+        .Ok(a) => a,
+        .Err(_e) => cand,
+    }
+}
+
+priv fn default_workdir() -> str needs { std.sys.Process } {
+    let s = "/tmp/opencode/bline_bench_"
+    s.push(std.text.show(std.sys.Process.pid()))
+    return s
+}
+
+priv fn emit_help() needs { std.sys.Stdio } {
+    let t = "bline-bench: pure-Blood git-parity benchmark harness\n\nUsage: bline_bench [flags]\n\nFlags:\n  --files N       corpus size (default 2000)\n  --seed N        deterministic seed (default 0x9E3779B97F4A7C15)\n  --warmups N     warmup iterations (default 3)\n  --iterations N  measured iterations (default 15)\n  --bin PATH      bline binary (overrides BLINE_BIN and defaults)\n  --workdir DIR   scratch directory (default /tmp/opencode/bline_bench_<pid>)\n  --help          show this help\n\nEnv:\n  BLINE_BIN       bline binary path\n\nExit codes: 0 pass, 1 threshold/tool failure, 2 usage, 3 missing baseline."
+    std.sys.Stdio.eprintln(t)
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers
+// ---------------------------------------------------------------------------
+
+priv fn exit0(status: std.sys.Exit) -> bool {
+    return status == (std.sys.Exit.Code { code: 0u8 })
+}
+
+priv fn git_run(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.cwd = cwd.clone()
+    return std.sys.Process.run_status(cmd)?
+}
+
+priv fn bin_run(bin: str, cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.cwd = cwd.clone()
+    return std.sys.Process.run_status(cmd)?
+}
+
+priv fn bline_agent(bin: str, tool: str, json: str, root: str, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin.clone())
+    std.sys.arg(mut cmd, "agent")
+    std.sys.arg(mut cmd, tool)
+    std.sys.arg(mut cmd, "--root")
+    std.sys.arg(mut cmd, root)
+    cmd.cwd = cwd.clone()
+    let child = std.sys.spawn_stdin(cmd)?
+    let w = try {
+        child.write_all(std.bytes.of_str(json))?
+    }
+    match w {
+        .Ok(()) => (),
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+    child.close_stdin()
+    return child.close()?
+}
+
+priv fn cp_a(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = bin_run("cp".clone(), ".".clone(), vec3("-a", src, dst))?
+    if !exit0(out.status) {
+        fail err_msg(out.stderr, "cp -a failed")
+    }
+}
+
+priv fn timed_git(cwd: str, args: Vec<str>) -> Run needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let out = git_run(cwd, args)?
+    let end = std.sys.Clock.now()
+    return Run { ns: end - start, ok: exit0(out.status), stderr: out.stderr }
+}
+
+priv fn timed_bline(bin: str, tool: str, json: str, root: str, cwd: str) -> Run needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let out = bline_agent(bin, tool, json, root, cwd)?
+    let end = std.sys.Clock.now()
+    return Run { ns: end - start, ok: exit0(out.status), stderr: out.stderr }
+}
+
+priv fn timed_git_checkpoint(cwd: str) -> Run needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let add = git_run(cwd.clone(), vec2("add", "-A"))?
+    let commit = git_run(cwd.clone(), vec4("commit", "-q", "-m", "bench"))?
+    let end = std.sys.Clock.now()
+    return Run { ns: end - start, ok: exit0(add.status) && exit0(commit.status), stderr: commit.stderr }
+}
+
+priv fn err_msg(stderr: str, what: str) -> std.sys.IoError {
+    let m = what.clone()
+    if stderr.len() > 0u64 {
+        m.push(": ")
+        m.push(stderr.clone())
+    }
+    return std.sys.io_of(1i32, m)
+}
+
+priv fn vec1(a: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    return v
+}
+
+priv fn vec2(a: str, b: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    return v
+}
+
+priv fn vec3(a: str, b: str, c: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    return v
+}
+
+priv fn vec4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v.push(d.clone())
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+priv fn rm_tree_opt(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ex = std.sys.Fs.exists(path.clone())?
+    if ex {
+        std.sys.Fs.remove_tree(path)?
+    }
+}
+
+priv fn write_file(root: str, rel: str, content: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(root, rel), content)?
+}
+
+priv fn write_corpus(root: str, entries: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in entries {
+        let abs = std.path.join(root.clone(), e.path)
+        let dir_res = try { std.path.parent(abs.clone())? }
+        let dir = match dir_res {
+            .Ok(d) => d,
+            .Err(_e) => root.clone(),
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(abs, e.content)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace setup and reset
+// ---------------------------------------------------------------------------
+
+priv fn setup_git(base: str, history: u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ws = std.path.join(base.clone(), "git")
+    rm_tree_opt(ws.clone())?
+    cp_a(std.path.join(base.clone(), "corpus"), ws.clone())?
+    let init = git_run(ws.clone(), vec2("init", "-q"))?
+    if !exit0(init.status) {
+        fail err_msg(init.stderr, "git init failed")
+    }
+    let cn = git_run(ws.clone(), vec3("config", "user.name", "bline-bench"))?
+    if !exit0(cn.status) {
+        fail err_msg(cn.stderr, "git config failed")
+    }
+    let ce = git_run(ws.clone(), vec3("config", "user.email", "bench@example.invalid"))?
+    if !exit0(ce.status) {
+        fail err_msg(ce.stderr, "git config failed")
+    }
+    let add = git_run(ws.clone(), vec2("add", "-A"))?
+    if !exit0(add.status) {
+        fail err_msg(add.stderr, "git add -A failed")
+    }
+    let cm = git_run(ws.clone(), vec4("commit", "-q", "-m", "c0"))?
+    if !exit0(cm.status) {
+        fail err_msg(cm.stderr, "git baseline commit failed")
+    }
+    let k = 1u64
+    while k < history {
+        write_file(ws.clone(), history_path(k), history_content(k))?
+        let add2 = git_run(ws.clone(), vec2("add", "-A"))?
+        if !exit0(add2.status) {
+            fail err_msg(add2.stderr, "git add -A failed")
+        }
+        let msg = "c"
+        msg.push(std.text.show(k))
+        let cm2 = git_run(ws.clone(), vec4("commit", "-q", "-m", msg))?
+        if !exit0(cm2.status) {
+            fail err_msg(cm2.stderr, "git history commit failed")
+        }
+        k += 1u64
+    }
+}
+
+priv fn git_reset_hard(ws: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = git_run(ws.clone(), vec3("reset", "--hard", "HEAD~1"))?
+    if !exit0(out.status) {
+        fail err_msg(out.stderr, "git reset --hard failed")
+    }
+}
+
+priv fn decode_cp_id(stdout: str) -> str fails { std.sys.IoError } {
+    let r = try { std.json.decode<CpId>(stdout)? }
+    return match r {
+        .Ok(v) => v.checkpoint,
+        .Err(_e) => fail err_msg("".clone(), "could not decode checkpoint id from bline response"),
+    }
+}
+
+@derive(std.Json)
+priv struct CpId {
+    checkpoint: str,
+}
+
+priv fn cp_msg(k: u64) -> str {
+    let s = "{\"message\":\"c"
+    s.push(std.text.show(k))
+    s.push("\"}")
+    return s
+}
+
+priv fn rewind_json(c0: str) -> str {
+    let s = "{\"checkpoint\":\""
+    s.push(c0)
+    s.push("\",\"dry_run\":false,\"confirm\":true}")
+    return s
+}
+
+// Sets up a fresh bline workspace with `history` checkpoints and returns the
+// id of the baseline checkpoint (the "c0" initial checkpoint).
+priv fn setup_bline(base: str, bin: str, history: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ws = std.path.join(base.clone(), "bline")
+    rm_tree_opt(ws.clone())?
+    cp_a(std.path.join(base.clone(), "corpus"), ws.clone())?
+    let init = bin_run(bin.clone(), base.clone(), vec3("init", "--root", ws.clone()))?
+    if !exit0(init.status) {
+        fail err_msg(init.stderr, "bline init failed")
+    }
+    let cp = bline_agent(bin.clone(), "checkpoint".clone(), "{\"message\":\"c0\"}".clone(), ws.clone(), base.clone())?
+    if !exit0(cp.status) {
+        fail err_msg(cp.stderr, "bline baseline checkpoint failed")
+    }
+    let c0 = decode_cp_id(cp.stdout)?
+    let k = 1u64
+    while k < history {
+        write_file(ws.clone(), history_path(k), history_content(k))?
+        let c = bline_agent(bin.clone(), "checkpoint".clone(), cp_msg(k), ws.clone(), base.clone())?
+        if !exit0(c.status) {
+            fail err_msg(c.stderr, "bline history checkpoint failed")
+        }
+        k += 1u64
+    }
+    return c0
+}
+
+// Snapshots the current (warm) bline workspace to `base/bline_snap`.
+priv fn snapshot_baseline(base: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bline = std.path.join(base.clone(), "bline")
+    let snap = std.path.join(base.clone(), "bline_snap")
+    rm_tree_opt(snap.clone())?
+    cp_a(bline, snap)?
+}
+
+// Restores the warm bline baseline snapshot, wiping the live workspace.
+priv fn restore_snapshot(base: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bline = std.path.join(base.clone(), "bline")
+    let snap = std.path.join(base.clone(), "bline_snap")
+    rm_tree_opt(bline.clone())?
+    cp_a(snap, bline)?
+}
+
+// ---------------------------------------------------------------------------
+// Workflow measurement
+// ---------------------------------------------------------------------------
+
+// Runs a read-only workflow (status clean/dirty, diff, log): both workspaces
+// are prepared by the caller and left untouched between iterations.
+priv fn collect_readonly(
+    git_ws: str,
+    bline_ws: str,
+    bin: str,
+    base: str,
+    git_args: Vec<str>,
+    bline_tool: str,
+    bline_json: str,
+    warmups: u64,
+    iters: u64,
+    name: str,
+) -> WorkflowResult needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let i = 0u64
+    while i < warmups {
+        let g = timed_git(git_ws.clone(), git_args.clone())?
+        if !g.ok {
+            fail err_msg(g.stderr, "git warmup failed")
+        }
+        let b = timed_bline(bin.clone(), bline_tool.clone(), bline_json.clone(), bline_ws.clone(), base.clone())?
+        if !b.ok {
+            fail err_msg(b.stderr, "bline warmup failed")
+        }
+        i += 1u64
+    }
+    let git_samples = Vec.new<u64>()
+    let bline_samples = Vec.new<u64>()
+    let j = 0u64
+    while j < iters {
+        let g = timed_git(git_ws.clone(), git_args.clone())?
+        if !g.ok {
+            fail err_msg(g.stderr, "git measurement failed")
+        }
+        git_samples.push(g.ns)
+        let b = timed_bline(bin.clone(), bline_tool.clone(), bline_json.clone(), bline_ws.clone(), base.clone())?
+        if !b.ok {
+            fail err_msg(b.stderr, "bline measurement failed")
+        }
+        bline_samples.push(b.ns)
+        j += 1u64
+    }
+    return workflow_result(name, git_samples, bline_samples)
+}
+
+priv fn wf_status_clean(base: str, bin: str, warmups: u64, iters: u64) -> WorkflowResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    setup_git(base.clone(), 1u64)?
+    setup_bline(base.clone(), bin.clone(), 1u64)?
+    let git_ws = std.path.join(base.clone(), "git")
+    let bline_ws = std.path.join(base.clone(), "bline")
+    return collect_readonly(git_ws, bline_ws, bin, base, vec2("status", "--porcelain"), "status".clone(), "{}".clone(), warmups, iters, "status_clean".clone())?
+}
+
+priv fn wf_status_dirty(base: str, bin: str, warmups: u64, iters: u64) -> WorkflowResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    setup_git(base.clone(), 1u64)?
+    let git_ws = std.path.join(base.clone(), "git")
+    write_file(git_ws.clone(), dirty_path(), dirty_content())?
+    setup_bline(base.clone(), bin.clone(), 1u64)?
+    let bline_ws = std.path.join(base.clone(), "bline")
+    write_file(bline_ws.clone(), dirty_path(), dirty_content())?
+    return collect_readonly(git_ws, bline_ws, bin, base, vec2("status", "--porcelain"), "status".clone(), "{}".clone(), warmups, iters, "status_dirty".clone())?
+}
+
+priv fn wf_diff(base: str, bin: str, warmups: u64, iters: u64) -> WorkflowResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    setup_git(base.clone(), 1u64)?
+    let git_ws = std.path.join(base.clone(), "git")
+    write_file(git_ws.clone(), dirty_path(), dirty_content())?
+    setup_bline(base.clone(), bin.clone(), 1u64)?
+    let bline_ws = std.path.join(base.clone(), "bline")
+    write_file(bline_ws.clone(), dirty_path(), dirty_content())?
+    return collect_readonly(git_ws, bline_ws, bin, base, vec1("diff"), "diff".clone(), "{}".clone(), warmups, iters, "diff".clone())?
+}
+
+priv fn wf_log(base: str, bin: str, warmups: u64, iters: u64) -> WorkflowResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    setup_git(base.clone(), LOG_HISTORY)?
+    setup_bline(base.clone(), bin.clone(), LOG_HISTORY)?
+    let git_ws = std.path.join(base.clone(), "git")
+    let bline_ws = std.path.join(base.clone(), "bline")
+    return collect_readonly(git_ws, bline_ws, bin, base, vec4("log", "-n", "20", "--oneline"), "log".clone(), "{\"limit\":20}".clone(), warmups, iters, "log".clone())?
+}
+
+priv fn wf_checkpoint(base: str, bin: str, warmups: u64, iters: u64) -> WorkflowResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let git_ws = std.path.join(base.clone(), "git")
+    setup_git(base.clone(), 1u64)?
+    let i = 0u64
+    while i < warmups {
+        write_file(git_ws.clone(), dirty_path(), dirty_content())?
+        let g = timed_git_checkpoint(git_ws.clone())?
+        if !g.ok {
+            fail err_msg(g.stderr, "git checkpoint warmup failed")
+        }
+        git_reset_hard(git_ws.clone())?
+        i += 1u64
+    }
+    let git_samples = Vec.new<u64>()
+    let j = 0u64
+    while j < iters {
+        write_file(git_ws.clone(), dirty_path(), dirty_content())?
+        let g = timed_git_checkpoint(git_ws.clone())?
+        if !g.ok {
+            fail err_msg(g.stderr, "git checkpoint failed")
+        }
+        git_samples.push(g.ns)
+        git_reset_hard(git_ws.clone())?
+        j += 1u64
+    }
+
+    let bline_ws = std.path.join(base.clone(), "bline")
+    let _ = setup_bline(base.clone(), bin.clone(), 1u64)?
+    snapshot_baseline(base.clone())?
+    let bline_samples = Vec.new<u64>()
+    let k = 0u64
+    while k < warmups + iters {
+        restore_snapshot(base.clone())?
+        write_file(bline_ws.clone(), dirty_path(), dirty_content())?
+        let b = timed_bline(bin.clone(), "checkpoint".clone(), "{\"message\":\"bench\"}".clone(), bline_ws.clone(), base.clone())?
+        if !b.ok {
+            fail err_msg(b.stderr, "bline checkpoint failed")
+        }
+        if k >= warmups {
+            bline_samples.push(b.ns)
+        }
+        k += 1u64
+    }
+    return workflow_result("checkpoint".clone(), git_samples, bline_samples)
+}
+
+priv fn wf_rewind(base: str, bin: str, warmups: u64, iters: u64) -> WorkflowResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let git_ws = std.path.join(base.clone(), "git")
+    setup_git(base.clone(), 1u64)?
+    let i = 0u64
+    while i < warmups {
+        write_file(git_ws.clone(), dirty_path(), dirty_content())?
+        let g = timed_git(git_ws.clone(), vec2("restore", "."))?
+        if !g.ok {
+            fail err_msg(g.stderr, "git restore warmup failed")
+        }
+        i += 1u64
+    }
+    let git_samples = Vec.new<u64>()
+    let j = 0u64
+    while j < iters {
+        write_file(git_ws.clone(), dirty_path(), dirty_content())?
+        let g = timed_git(git_ws.clone(), vec2("restore", "."))?
+        if !g.ok {
+            fail err_msg(g.stderr, "git restore failed")
+        }
+        git_samples.push(g.ns)
+        j += 1u64
+    }
+
+    let bline_ws = std.path.join(base.clone(), "bline")
+    let c0 = setup_bline(base.clone(), bin.clone(), 1u64)?
+    snapshot_baseline(base.clone())?
+    let bline_samples = Vec.new<u64>()
+    let k = 0u64
+    while k < warmups + iters {
+        restore_snapshot(base.clone())?
+        write_file(bline_ws.clone(), dirty_path(), dirty_content())?
+        let b = timed_bline(bin.clone(), "rewind".clone(), rewind_json(c0.clone()), bline_ws.clone(), base.clone())?
+        if !b.ok {
+            fail err_msg(b.stderr, "bline rewind failed")
+        }
+        if k >= warmups {
+            bline_samples.push(b.ns)
+        }
+        k += 1u64
+    }
+    return workflow_result("rewind".clone(), git_samples, bline_samples)
+}
+
+// ---------------------------------------------------------------------------
+// Harness driver
+// ---------------------------------------------------------------------------
+
+priv fn run_harness(cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Prerequisites: git and bline baselines must be present.
+    let git_ver = try { git_run(".".clone(), vec1("--version"))? }
+    let git_ok = match git_ver {
+        .Ok(o) => exit0(o.status) && o.stdout.contains("git version"),
+        .Err(_e) => false,
+    }
+    if !git_ok {
+        std.sys.Stdio.eprintln("bline-bench: missing git baseline (git --version failed); refusing to run")
+        return 3u8
+    }
+    let bline_ver = try { bin_run(cfg.bin.clone(), ".".clone(), vec1("--version"))? }
+    let bline_ok = match bline_ver {
+        .Ok(o) => exit0(o.status),
+        .Err(_e) => false,
+    }
+    if !bline_ok {
+        let msg = "bline-bench: missing bline baseline (binary not runnable: ".clone()
+        msg.push(cfg.bin.clone())
+        msg.push("); refusing to run")
+        std.sys.Stdio.eprintln(msg)
+        return 3u8
+    }
+    let git_version = match git_ver {
+        .Ok(o) => std.text.trim(o.stdout),
+        .Err(_e) => "git (unknown version)".clone(),
+    }
+    let bline_version = match bline_ver {
+        .Ok(o) => std.text.trim(o.stdout),
+        .Err(_e) => "bline (unknown version)".clone(),
+    }
+
+    // 2. Corpus.
+    let entries = generate(cfg.seed, cfg.files)
+    let corpus_hash = corpus_hash(entries.clone())
+    let text_files = text_count(cfg.files)
+    let binary_files = binary_count(cfg.files)
+
+    // 3. Scratch workspace and one-time corpus template.
+    std.sys.Fs.make_dir_all(cfg.workdir.clone())?
+    let base = std.sys.Fs.resolve(cfg.workdir.clone())?
+    let corpus_dir = std.path.join(base.clone(), "corpus")
+    rm_tree_opt(corpus_dir.clone())?
+    std.sys.Fs.make_dir_all(corpus_dir.clone())?
+    write_corpus(corpus_dir.clone(), entries)?
+
+    // 4. Workflows.
+    let rows = Vec.new<WorkflowResult>()
+    rows.push(wf_status_clean(base.clone(), cfg.bin.clone(), cfg.warmups, cfg.iterations)?)
+    rows.push(wf_status_dirty(base.clone(), cfg.bin.clone(), cfg.warmups, cfg.iterations)?)
+    rows.push(wf_checkpoint(base.clone(), cfg.bin.clone(), cfg.warmups, cfg.iterations)?)
+    rows.push(wf_diff(base.clone(), cfg.bin.clone(), cfg.warmups, cfg.iterations)?)
+    rows.push(wf_log(base.clone(), cfg.bin.clone(), cfg.warmups, cfg.iterations)?)
+    rows.push(wf_rewind(base.clone(), cfg.bin.clone(), cfg.warmups, cfg.iterations)?)
+
+    let acceptance = evaluate(rows.clone())
+    let date_utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let host = std.sys.Env.hostname()?
+    let report = BenchReport {
+        harness: "bline_bench (pure-Blood, CLI mirror)".clone(),
+        date_utc: date_utc,
+        host: host,
+        seed: cfg.seed,
+        corpus_files: cfg.files,
+        text_files: text_files,
+        binary_files: binary_files,
+        corpus_hash: corpus_hash,
+        git_version: git_version,
+        blood_version: BLOOD_TOOLCHAIN.clone(),
+        bline_version: bline_version,
+        bline_bin: cfg.bin.clone(),
+        bline_measurement: "bline agent CLI mirror (process per call; no persistent MCP session)".clone(),
+        git_commands: git_command_list(),
+        bline_commands: bline_command_list(),
+        warmups: cfg.warmups,
+        iterations: cfg.iterations,
+        workflows: rows,
+        acceptance: acceptance.clone(),
+    }
+
+    // 5. Emit reports.
+    let json = std.json.encode(report)
+    let md = markdown(report)
+    let json_path = std.path.join(base.clone(), "bench_report.json")
+    let md_path = std.path.join(base.clone(), "bench_report.md")
+    std.sys.Fs.write(json_path.clone(), std.bytes.of_str(json.clone()))?
+    std.sys.Fs.write(md_path.clone(), std.bytes.of_str(md.clone()))?
+    let out_res = try { std.sys.Stdio.write_out(std.bytes.of_str(md.clone()))? }
+    let _ = match out_res {
+        .Ok(()) => (),
+        .Err(_e) => (),
+    }
+    let done_msg = "bline-bench: reports written to ".clone()
+    done_msg.push(json_path.clone())
+    done_msg.push(" and ")
+    done_msg.push(md_path.clone())
+    std.sys.Stdio.eprintln(done_msg)
+
+    // 6. Gate.
+    if !acceptance.gate_passed {
+        let msg = "bline-bench: performance-parity gate FAILED (all_median_le_git=".clone()
+        msg.push(std.text.show(acceptance.all_median_le_git))
+        msg.push("; hot_paths_strictly_faster=")
+        msg.push(std.text.show(acceptance.hot_paths_strictly_faster))
+        msg.push(")")
+        std.sys.Stdio.eprintln(msg)
+        return 1u8
+    }
+    return 0u8
+}
+
+priv fn git_command_list() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("git status --porcelain".clone())
+    v.push("git diff".clone())
+    v.push("git log -n 20 --oneline".clone())
+    v.push("git add -A && git commit -m bench".clone())
+    v.push("git restore .".clone())
+    return v
+}
+
+priv fn bline_command_list() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("bline agent status {}".clone())
+    v.push("bline agent diff {}".clone())
+    v.push("bline agent log {limit:20}".clone())
+    v.push("bline agent checkpoint {message:bench}".clone())
+    v.push("bline agent rewind {dry_run:false,confirm:true}".clone())
+    return v
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if flag_present(args.clone(), "--help".clone()) {
+        emit_help()
+        return 0u8
+    }
+    let result = try {
+        let files = opt_u64(args.clone(), "--files".clone(), DEFAULT_FILES)
+        let seed = opt_u64(args.clone(), "--seed".clone(), DEFAULT_SEED)
+        let warmups = opt_u64(args.clone(), "--warmups".clone(), DEFAULT_WARMUPS)
+        let iterations = opt_u64(args.clone(), "--iterations".clone(), DEFAULT_ITERATIONS)
+        let bin = find_bin(flag(args.clone(), "--bin".clone()))
+        let wd = flag(args.clone(), "--workdir".clone())
+        let workdir = match wd {
+            .Some(w) => w,
+            .None => default_workdir(),
+        }
+        let cfg = Config { files: files, seed: seed, warmups: warmups, iterations: iterations, bin: bin, workdir: workdir }
+        let code = run_harness(cfg)?
+        code
+    }
+    return match result {
+        .Ok(code) => code,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bline-bench: failure")
+            std.sys.Stdio.eprintln(e.path)
+            return 1u8
+        },
     }
 }

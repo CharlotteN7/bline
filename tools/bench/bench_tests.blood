@@ -1,8 +1,16 @@
 namespace bline_bench;
 
+// ---------------------------------------------------------------------------
+// Tests for the git-parity benchmark harness.
+//
+// Pure tests (corpus determinism, statistics, threshold evaluation) are
+// VM-runnable. Native tests exercise the process-based reset mechanism and
+// missing-baseline detection. All corpus content is synthetic and generated
+// deterministically at runtime; no secrets are involved.
+// ---------------------------------------------------------------------------
+
 // CP0 compatibility probe for the process, environment, filesystem, and clock
 // facilities the git-parity benchmark harness needs.
-
 @tag("native")
 test "cp0 bench probe: process capture with cwd and env, plus clocks" {
     provide { std.sys.Host } {
@@ -39,4 +47,243 @@ test "cp0 bench probe: process capture with cwd and env, plus clocks" {
 test "cp0 bench dependencies are ready" {
     assert bline.engine.core_ready()
     assert bline.mcp.core_ready()
+}
+
+// ---------------------------------------------------------------------------
+// Pure: corpus generation
+// ---------------------------------------------------------------------------
+
+test "corpus generation is deterministic and split text/binary" {
+    let a = generate(DEFAULT_SEED, 200u64)
+    let b = generate(DEFAULT_SEED, 200u64)
+    assert a == b
+    assert a.len() == 200u64
+    assert binary_count(200u64) == 40u64
+    assert text_count(200u64) == 160u64
+
+    let bin_count = 0u64
+    let txt_count = 0u64
+    for e in a.clone() {
+        if e.binary {
+            bin_count += 1u64
+        } else {
+            txt_count += 1u64
+        }
+    }
+    assert bin_count == 40u64
+    assert txt_count == 160u64
+    // binary files must not be valid UTF-8 (forced NUL first byte)
+    for e in a.clone() {
+        if e.binary {
+            assert e.content.len() > 0u64
+            assert e.content[0u64] == 0u8
+        }
+    }
+    // paths are unique
+    let seen = Vec.new<str>()
+    for e in a.clone() {
+        assert !seen.contains(e.path.clone())
+        seen.push(e.path.clone())
+    }
+}
+
+test "corpus hash is deterministic and seed-sensitive" {
+    let h1 = corpus_hash(generate(DEFAULT_SEED, 100u64))
+    let h2 = corpus_hash(generate(DEFAULT_SEED, 100u64))
+    let h3 = corpus_hash(generate(DEFAULT_SEED + 1u64, 100u64))
+    assert h1 == h2
+    assert h1 != h3
+    assert h1.len() == 64u64
+}
+
+test "dirty content differs from the generated baseline" {
+    let baseline = text_content(0u64)
+    let dirty = dirty_content()
+    assert baseline != dirty
+    assert dirty_path() == "src/d00/file0000.txt"
+    assert history_content(1u64) != text_content(1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Pure: statistics and thresholds
+// ---------------------------------------------------------------------------
+
+test "median and nearest-rank p95 statistics" {
+    let five = Vec.new<u64>()
+    five.push(5u64)
+    five.push(1u64)
+    five.push(3u64)
+    five.push(4u64)
+    five.push(2u64)
+    assert median_ns(five.clone()) == 3u64
+    assert p95_ns(five.clone()) == 5u64
+
+    let four = Vec.new<u64>()
+    four.push(10u64)
+    four.push(40u64)
+    four.push(20u64)
+    four.push(30u64)
+    assert median_ns(four.clone()) == 25u64
+
+    let one = Vec.new<u64>()
+    one.push(7u64)
+    assert median_ns(one.clone()) == 7u64
+    assert p95_ns(one.clone()) == 7u64
+
+    let empty = Vec.new<u64>()
+    assert median_ns(empty.clone()) == 0u64
+    assert p95_ns(empty.clone()) == 0u64
+}
+
+test "millisecond and ratio formatting" {
+    assert fmt_f64_3(1.541f64) == "1.541"
+    assert fmt_f64_3(2.0f64) == "2.000"
+    assert fmt_f64_3(0.0f64) == "0.000"
+    assert ratio(30000000u64, 20000000u64) == 1.5f64
+    assert ratio(1000000u64, 0u64) == 0.0f64
+    assert ns_to_ms(1000000u64) == 1.0f64
+}
+
+priv fn wr(name: str, git_ms: f64, bline_ms: f64) -> WorkflowResult {
+    return WorkflowResult {
+        workflow: name.clone(),
+        git_median_ms: git_ms,
+        git_p95_ms: git_ms,
+        bline_median_ms: bline_ms,
+        bline_p95_ms: bline_ms,
+        ratio_median: if git_ms == 0.0f64 { 0.0f64 } else { bline_ms / git_ms },
+        ratio_p95: 0.0f64,
+        median_le_git: bline_ms <= git_ms,
+    }
+}
+
+test "threshold evaluation passes when all workflows meet gates" {
+    let rows = Vec.new<WorkflowResult>()
+    rows.push(wr("status_clean".clone(), 20.0f64, 15.0f64))
+    rows.push(wr("status_dirty".clone(), 20.0f64, 18.0f64))
+    rows.push(wr("checkpoint".clone(), 60.0f64, 50.0f64))
+    rows.push(wr("diff".clone(), 14.0f64, 14.0f64))
+    rows.push(wr("log".clone(), 8.0f64, 8.0f64))
+    rows.push(wr("rewind".clone(), 26.0f64, 26.0f64))
+    let acc = evaluate(rows)
+    assert acc.all_median_le_git
+    assert acc.hot_paths_strictly_faster
+    assert acc.gate_passed
+}
+
+test "threshold evaluation fails on a hot-path regression" {
+    let rows = Vec.new<WorkflowResult>()
+    rows.push(wr("status_clean".clone(), 20.0f64, 25.0f64))
+    rows.push(wr("status_dirty".clone(), 20.0f64, 18.0f64))
+    rows.push(wr("checkpoint".clone(), 60.0f64, 50.0f64))
+    rows.push(wr("diff".clone(), 14.0f64, 14.0f64))
+    rows.push(wr("log".clone(), 8.0f64, 8.0f64))
+    rows.push(wr("rewind".clone(), 26.0f64, 26.0f64))
+    let acc = evaluate(rows)
+    assert !acc.all_median_le_git
+    assert !acc.hot_paths_strictly_faster
+    assert !acc.gate_passed
+}
+
+test "threshold evaluation fails when a non-hot workflow is slower" {
+    let rows = Vec.new<WorkflowResult>()
+    rows.push(wr("status_clean".clone(), 20.0f64, 15.0f64))
+    rows.push(wr("status_dirty".clone(), 20.0f64, 18.0f64))
+    rows.push(wr("checkpoint".clone(), 60.0f64, 50.0f64))
+    rows.push(wr("diff".clone(), 14.0f64, 20.0f64))
+    rows.push(wr("log".clone(), 8.0f64, 8.0f64))
+    rows.push(wr("rewind".clone(), 26.0f64, 26.0f64))
+    let acc = evaluate(rows)
+    assert !acc.all_median_le_git
+    assert acc.hot_paths_strictly_faster
+    assert !acc.gate_passed
+}
+
+// ---------------------------------------------------------------------------
+// Native: process-based reset and missing-baseline detection
+// ---------------------------------------------------------------------------
+
+priv fn tg(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv = Vec.new<str>()
+    argv.push("git")
+    let i = 0u64
+    while i < args.len() {
+        argv.push(args[i].clone())
+        i += 1u64
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    return std.sys.Process.run_status(cmd)?
+}
+
+priv fn strs2(a: str, b: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    return v
+}
+
+priv fn strs3(a: str, b: str, c: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    return v
+}
+
+priv fn strs4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v.push(d.clone())
+    return v
+}
+
+@tag("native")
+test "git checkpoint reset restores identical baseline state" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-bench-reset-")?
+        let root = td.path()
+        defer td.close_quiet()
+
+        let file = std.path.join(root.clone(), "f.txt")
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("baseline\n"))?
+
+        let i0 = tg(root.clone(), strs2("init", "-q"))?
+        assert i0.status == (std.sys.Exit.Code { code: 0u8 })
+        let c0 = tg(root.clone(), strs3("config", "user.name", "b"))?
+        assert c0.status == (std.sys.Exit.Code { code: 0u8 })
+        let c1 = tg(root.clone(), strs3("config", "user.email", "b@e"))?
+        assert c1.status == (std.sys.Exit.Code { code: 0u8 })
+        let a0 = tg(root.clone(), strs2("add", "-A"))?
+        assert a0.status == (std.sys.Exit.Code { code: 0u8 })
+        let cm0 = tg(root.clone(), strs4("commit", "-q", "-m", "c0"))?
+        assert cm0.status == (std.sys.Exit.Code { code: 0u8 })
+
+        // dirty the file and commit a second checkpoint
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("modified\n"))?
+        let a1 = tg(root.clone(), strs2("add", "-A"))?
+        assert a1.status == (std.sys.Exit.Code { code: 0u8 })
+        let cm1 = tg(root.clone(), strs4("commit", "-q", "-m", "c1"))?
+        assert cm1.status == (std.sys.Exit.Code { code: 0u8 })
+
+        // reset hard to the previous commit
+        let rs = tg(root.clone(), strs3("reset", "--hard", "HEAD~1"))?
+        assert rs.status == (std.sys.Exit.Code { code: 0u8 })
+
+        // the working tree is restored to the identical baseline bytes
+        let bytes = std.sys.Fs.read(file.clone())?
+        assert bytes == std.bytes.of_str("baseline\n")
+    }
+}
+
+@tag("native")
+test "missing binary baseline is detected" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/nonexistent/bline-bench-missing-xyz")
+        std.sys.arg(mut cmd, "--version")
+        let r = try { std.sys.Process.run_status(cmd)? }
+        assert r is .Err(_)
+    }
 }

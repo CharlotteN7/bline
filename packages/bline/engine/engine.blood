@@ -324,6 +324,29 @@ pub fn s_write_object(store: bline.store.Store, id: str, bytes: [u8]) needs { st
     }
 }
 
+/// Writes a content-addressed object without an fsync (atomic rename only).
+/// Used for regenerable blob writes during checkpoint/rewind; checkpoints,
+/// manifests, and the head ref remain durable.
+pub fn s_write_object_nodurable(store: bline.store.Store, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.write_object_nodurable(store.clone(), id, bytes)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_object_presence(store: bline.store.Store) -> Map<str, bool> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.object_presence(store.clone())?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
 pub fn s_has_object(store: bline.store.Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
     let res = try {
         bline.store.Store.has_object(store, id)?
@@ -613,7 +636,7 @@ pub fn fs_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } 
     return names
 }
 
-pub fn atomic_write_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Error } {
+priv fn atomic_write_mode_inner(path: str, bytes: [u8], mode: u32, durable: bool) needs { std.sys.Fs } fails { Error } {
     let create_res: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, mode)
     let af: std.sys.AtomicFile = match create_res {
         .Ok(f) => f,
@@ -627,11 +650,30 @@ pub fn atomic_write_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs }
             fail Error.IoFailure
         },
     }
-    let commit_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)
-    match commit_res {
+    if durable {
+        let commit_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)
+        match commit_res {
+            .Ok(_) => (),
+            .Err(_e) => fail Error.IoFailure,
+        }
+        return
+    }
+    let commit_res2: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit(move af)
+    match commit_res2 {
         .Ok(_) => (),
         .Err(_e) => fail Error.IoFailure,
     }
+}
+
+pub fn atomic_write_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Error } {
+    atomic_write_mode_inner(path, bytes, mode, true)?
+}
+
+/// Atomic file write (temp + rename) without an fsync. Used to restore
+/// workspace files during rewind; the pre-restore checkpoint remains the
+/// durable safety record, and the operation can be re-run after a crash.
+pub fn atomic_write_mode_nodurable(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Error } {
+    atomic_write_mode_inner(path, bytes, mode, false)?
 }
 
 pub fn clock_now_ms() -> u64 needs { std.sys.Clock } {
@@ -798,6 +840,11 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
     let config = s_load_config(store.clone())?
     let limits = config.limits.clone()
     let cache = load_scan_cache(store.clone())
+    let object_presence = if cache.len() > 0u64 {
+        s_object_presence(store.clone())?
+    } else {
+        Map.new<str, bool>()
+    }
     let blob_seen = Map.new<str, bool>()
     let entries = Vec.new<bline.snapshot.ManifestEntry>()
     let blobs = Vec.new<BlobBytes>()
@@ -862,7 +909,8 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
                     if cached is .Some(c) {
                         if c.size == size && c.executable == exec &&
                             c.mtime_ns == st.modified.ns && c.ctime_ns == st.changed.ns &&
-                            bline.snapshot.is_lower_hex(c.blob.clone(), 64u64) {
+                            bline.snapshot.is_lower_hex(c.blob.clone(), 64u64) &&
+                            object_presence.lookup(c.blob.clone()) is .Some(true) {
                             mut_blob = c.blob.clone()
                             mut_reused = true
                         }
@@ -930,16 +978,18 @@ priv fn save_scan_cache(store: bline.store.Store, scan: ScanResult) needs { std.
 // Author verification and trust classification
 // ---------------------------------------------------------------------------
 
-pub fn checkpoint_trust(store: bline.store.Store, sc: bline.snapshot.SignedCheckpoint) -> str needs { std.sys.Fs } fails { Error } {
+/// Classifies a verified checkpoint as local/trusted/untrusted/revoked/invalid
+/// given the already-loaded local key id and trust store. Pure (no I/O); lets
+/// `log` verify signatures per returned entry without reloading identity and
+/// trust files for every entry.
+priv fn trust_class_for(sc: bline.snapshot.SignedCheckpoint, local_key_id: str, trust: bline.identity.TrustStore) -> str {
     if !bline.identity.verify_checkpoint(sc.clone()) {
         return "invalid".clone()
     }
-    let local = s_load_identity(store.clone())?
-    if sc.payload.author.key_id == local.public.key_id {
+    if sc.payload.author.key_id == local_key_id {
         return "local".clone()
     }
-    let trust = s_load_trust(store)?
-    let found = bline.identity.trust_lookup(trust.clone(), sc.payload.author.key_id.clone())
+    let found = bline.identity.trust_lookup(trust, sc.payload.author.key_id.clone())
     let .Some(anchor) = found else { return "untrusted".clone() }
     if anchor.status == bline.identity.TrustStatus.Revoked {
         return "revoked".clone()
@@ -949,6 +999,12 @@ pub fn checkpoint_trust(store: bline.store.Store, sc: bline.snapshot.SignedCheck
         return "invalid".clone()
     }
     return "trusted".clone()
+}
+
+pub fn checkpoint_trust(store: bline.store.Store, sc: bline.snapshot.SignedCheckpoint) -> str needs { std.sys.Fs } fails { Error } {
+    let local = s_load_identity(store.clone())?
+    let trust = s_load_trust(store)?
+    return trust_class_for(sc, local.public.key_id.clone(), trust)
 }
 
 // Verifies signature and requires author local or trusted.
@@ -1077,7 +1133,7 @@ pub fn create_checkpoint_with_scan_locked(
     let effective_kind = if head is .None { bline.snapshot.CheckpointKind.Initial } else { requested_kind }
     for b in scan.blobs.clone() {
         if !s_has_object(store.clone(), b.id.clone())? {
-            s_write_object(store.clone(), b.id.clone(), b.bytes.clone())?
+            s_write_object_nodurable(store.clone(), b.id.clone(), b.bytes.clone())?
         }
     }
     s_write_manifest(store.clone(), scan.manifest.clone())?
@@ -1187,6 +1243,8 @@ pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs
     }
     let total = line.len()
     let entries = Vec.new<LogEntry>()
+    let local_key_id = s_load_identity(store.clone())?.public.key_id.clone()
+    let trust_store = s_load_trust(store.clone())?
     let mut_i = 0u64
     while mut_i < line.len() {
         if limit > 0u64 && entries.len() >= limit {
@@ -1196,7 +1254,7 @@ pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs
         let ci_opt = cp_index.lookup(cid.clone())
         let .Some(ci) = ci_opt else { fail Error.CorruptStore }
         let sc = cps[ci].clone()
-        let trust = checkpoint_trust(store.clone(), sc.clone())?
+        let trust = trust_class_for(sc.clone(), local_key_id.clone(), trust_store.clone())
         let m_res = try {
             let m = s_read_manifest(store.clone(), sc.payload.manifest.clone())?
             m.clone()

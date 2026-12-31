@@ -313,3 +313,27 @@ test "cp4 engine: sync_merge conflict lifecycle follows merge_take and merge_com
         let _ = cbase
     }
 }
+
+@tag("native")
+test "cp4 engine: non-durable object write round-trips and rejects a bad id" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-p1-obj-")?
+        defer td.close_quiet()
+        let root = td.path().clone()
+        let store = bline.store.init_store(root.clone())?
+        let bytes = std.bytes.of_str("payload-123\n")
+        let id = bline.snapshot.blob_id(bytes.clone())
+        s_write_object_nodurable(store.clone(), id.clone(), bytes.clone())?
+        assert s_has_object(store.clone(), id.clone())? == true
+        let read = s_read_object(store.clone(), id.clone())?
+        assert read == bytes
+        let bad = try {
+            let _w = s_write_object_nodurable(store.clone(), "00".clone(), bytes.clone())?
+            true
+        }
+        match bad {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "InvalidArguments",
+        }
+    }
+}
