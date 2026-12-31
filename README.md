@@ -55,10 +55,13 @@ remote-mutation tool. Structured agent skills ship in `.opencode/skills/`.
 
 Operator commands are separate and intentional: `init`, `import-git`,
 `identity`, `trust`, `remote`, `mcp`, `lane` (`create`/`remove`/`list`),
-`agents` (`add`/`revoke`/`list`), and `claim` (`acquire`/`renew`/`release`/`list`).
+`agents` (`add`/`revoke`/`list`), `claim` (`acquire`/`renew`/`release`/`list`),
+and `gc` (`--apply`; dry-run default).
 `lane` creates a named per-lane head ref forked from a trusted checkpoint;
 `agents` registers per-agent public keys and lane grants; `claim` manages
-TTL path leases. The closed agent tool set remains the 16 tools listed above;
+TTL path leases; `gc` is operator-only garbage collection pinned by every lane
+head and imported peer tip, retaining reachable checkpoints, manifests, and
+objects while pruning unreachable data and expired claim tombstones. The closed agent tool set remains the 16 tools listed above;
 head-scoped tools accept an optional `lane` field defaulting to `main` (responses
 echo the resolved lane), while `safe_read_file`, `mask_text`, and `scan_path`
 do not accept `lane`. `sync_*` and `merge_*` currently support the `main` lane
@@ -130,8 +133,10 @@ published for it. Release archives include `README.md`, both licenses, and
 - Syncing grants trusted recipients access to all tracked workspace content;
   the vault, keys, trust anchors, and config are never synced.
 - The MVP remote is a file-backed shared-directory hub, not a network
-  service. HTTP transport, garbage collection, key rotation, and alternate
-  merge bases are deferred.
+  service. HTTP transport, key rotation, alternate merge bases, event queues,
+  and worktree hooks are deferred. Operator-only `gc` is implemented with a
+  dry-run default and `--apply` to prune unreachable checkpoints/objects and
+  expired claim tombstones while retaining all lane heads and peer tips.
 - Masking covers built-in detectors and registered custom terms; values that
   are substrings of rendered tokens and token-shaped raw input follow the
   documented protected-syntax semantics.
