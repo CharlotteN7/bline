@@ -94,6 +94,7 @@ jobs:
           fi
           tar -xzf "${{ matrix.asset }}"
           echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          export PATH="$BLOOD_DIR:$PATH"
           # Fail loudly on a missing or mismatched toolchain.
           blood --version
           blood --version | grep -q '^blood 0\.0\.26 '
@@ -117,6 +118,7 @@ jobs:
           $blood = Get-ChildItem -Path $dir -Recurse -Filter "blood.exe" | Select-Object -First 1
           if (-not $blood) { throw "blood.exe not found in archive" }
           Add-Content -Path $env:GITHUB_PATH -Value $blood.Directory.FullName
+          $env:Path = "$($blood.Directory.FullName);$env:Path"
           $v = & blood.exe --version
           Write-Output $v
           if ($v -notmatch '^blood 0\.0\.26 ') { throw "unexpected blood version: $v" }

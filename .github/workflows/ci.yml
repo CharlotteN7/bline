@@ -51,6 +51,7 @@ jobs:
           echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $ASSET" | sha256sum -c -
           tar -xzf "$ASSET"
           echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          export PATH="$BLOOD_DIR:$PATH"
           # Fail loudly on a missing or mismatched toolchain.
           blood --version
           blood --version | grep -q '^blood 0\.0\.26 '
