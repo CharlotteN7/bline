@@ -97,6 +97,37 @@ priv fn flag_present(args: Vec<str>, flag: str) -> bool {
     return false
 }
 
+priv fn parse_u64_dec(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 20u64 {
+        return .None
+    }
+    let v = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    return .Some(v)
+}
+
+priv fn collect_flag_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    return out
+}
+
 priv fn collect_recipients(args: Vec<str>) -> Vec<str> {
     let out = Vec.new<str>()
     let i = 0u64
@@ -409,6 +440,197 @@ pub fn cmd_remote_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+pub fn cmd_lane(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        return usage_fail()
+    }
+    let sub = args[1u64].clone()
+    let store = bline.store.Store { workspace: root.clone() }
+    if sub == "create" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let lane_id = args[2u64].clone()
+        let base = flag_value(args.clone(), "--base".clone())
+        let agent = flag_value(args, "--agent".clone())
+        let res = try {
+            let r = bline.engine.lane_create(store, lane_id, base, agent)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: lane create failed"),
+        }
+    }
+    if sub == "remove" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let prune = flag_present(args.clone(), "--prune-worktree".clone())
+        let res = try {
+            let r = bline.engine.lane_remove(store, args[2u64].clone(), prune)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: lane remove failed"),
+        }
+    }
+    if sub == "list" {
+        let res = try {
+            let r = bline.engine.lane_list(store)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: lane list failed"),
+        }
+    }
+    return usage_fail()
+}
+
+pub fn cmd_agents(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        return usage_fail()
+    }
+    let sub = args[1u64].clone()
+    let store = bline.store.Store { workspace: root.clone() }
+    if sub == "add" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let agent_id = args[2u64].clone()
+        let key_file_opt = flag_value(args.clone(), "--key-file".clone())
+        let label_opt = flag_value(args.clone(), "--label".clone())
+        let .Some(key_file) = key_file_opt else { return usage_fail() }
+        let .Some(label) = label_opt else { return usage_fail() }
+        let text_opt = read_file_text_opt(key_file)
+        let .Some(text) = text_opt else { return fail_msg("bline: agents add failed") }
+        let dec = try {
+            let id = bline.identity.decode_public_identity(text)?
+            id.clone()
+        }
+        let id = match dec {
+            .Ok(v) => v,
+            .Err(_e) => return fail_msg("bline: agents add failed"),
+        }
+        let lanes = collect_flag_values(args, "--lane".clone())
+        let res = try {
+            let r = bline.engine.agent_add(store, agent_id, id, label, lanes)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: agents add failed"),
+        }
+    }
+    if sub == "revoke" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let res = try {
+            let r = bline.engine.agent_revoke(store, args[2u64].clone())?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: agents revoke failed"),
+        }
+    }
+    if sub == "list" {
+        let res = try {
+            let r = bline.engine.agent_list(store)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: agents list failed"),
+        }
+    }
+    return usage_fail()
+}
+
+pub fn cmd_claim(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        return usage_fail()
+    }
+    let sub = args[1u64].clone()
+    let store = bline.store.Store { workspace: root.clone() }
+    if sub == "acquire" {
+        let path_opt = flag_value(args.clone(), "--path".clone())
+        let ttl_opt = flag_value(args.clone(), "--ttl".clone())
+        let lane_opt = flag_value(args.clone(), "--lane".clone())
+        let .Some(path) = path_opt else { return usage_fail() }
+        let .Some(ttl_text) = ttl_opt else { return usage_fail() }
+        let .Some(ttl) = parse_u64_dec(ttl_text) else { return usage_fail() }
+        let lane = match lane_opt { .Some(l) => l, .None => "main".clone() }
+        let key_opt = flag_value(args, "--key".clone())
+        let key = match key_opt {
+            .Some(k) => k,
+            .None => {
+                let id_res = try {
+                    let rec = bline.engine.s_load_identity(store.clone())?
+                    rec.public.key_id.clone()
+                }
+                match id_res {
+                    .Ok(k) => k,
+                    .Err(_e) => return fail_msg("bline: claim acquire failed"),
+                }
+            },
+        }
+        let res = try {
+            let r = bline.engine.claim_acquire(store, lane, key, path, ttl)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: claim acquire failed"),
+        }
+    }
+    if sub == "renew" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let ttl_opt = flag_value(args.clone(), "--ttl".clone())
+        let .Some(ttl_text) = ttl_opt else { return usage_fail() }
+        let .Some(ttl) = parse_u64_dec(ttl_text) else { return usage_fail() }
+        let res = try {
+            let r = bline.engine.claim_renew(store, args[2u64].clone(), ttl)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: claim renew failed"),
+        }
+    }
+    if sub == "release" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let res = try {
+            let r = bline.engine.claim_release(store, args[2u64].clone())?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: claim release failed"),
+        }
+    }
+    if sub == "list" {
+        let lane_opt = flag_value(args, "--lane".clone())
+        let lane = match lane_opt { .Some(l) => l, .None => "main".clone() }
+        let res = try {
+            let r = bline.engine.claims_list(store, lane)?
+            r.clone()
+        }
+        match res {
+            .Ok(r) => { print_json(r); return 0 }
+            .Err(_e) => return fail_msg("bline: claim list failed"),
+        }
+    }
+    return usage_fail()
+}
+
 pub fn cmd_agent(args: Vec<str>) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
@@ -504,6 +726,15 @@ pub fn main() -> u8 needs {
             return cmd_trust_list(root)
         }
         return usage_fail()
+    }
+    if cmd == "lane" {
+        return cmd_lane(root, args)
+    }
+    if cmd == "agents" {
+        return cmd_agents(root, args)
+    }
+    if cmd == "claim" {
+        return cmd_claim(root, args)
     }
     if cmd == "remote" {
         if args.len() < 2u64 {

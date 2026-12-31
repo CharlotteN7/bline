@@ -1,0 +1,186 @@
+namespace bline.engine;
+
+priv fn p1_seed(offset: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = offset + i.to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn p1_write(root: str, rel: str, body: str) needs { std.sys.Fs } fails { Error } {
+    let abs = std.path.join(root.clone(), rel.clone())
+    atomic_write_mode(abs, std.bytes.of_str(body), 420u32)?
+}
+
+test "p1 swarm: lane authorization and claim prefix overlap algebra" {
+    let lane = bline.identity.LaneRecord {
+        version: 1u64,
+        lane_id: "lane_a".clone(),
+        base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        allowed_keys: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()],
+        agent: .None,
+        worktree: .None,
+        created_at_ms: 1u64,
+    }
+    assert bline.identity.lane_authorized(lane.clone(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone())
+    assert !bline.identity.lane_authorized(lane.clone(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone())
+    assert claim_prefixes_overlap("".clone(), "src/a".clone())
+    assert claim_prefixes_overlap("src".clone(), "src/a".clone())
+    assert claim_prefixes_overlap("src/a".clone(), "src/a".clone())
+    assert !claim_prefixes_overlap("src".clone(), "src2/a".clone())
+    assert !claim_prefixes_overlap("src/a".clone(), "src/b".clone())
+}
+
+@tag("native")
+test "p1 swarm: lanes, per-lane refs/locks, agent auth, and claims" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-p1-swarm-")?
+        defer td.close_quiet()
+        let root = td.path().clone()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "alpha\n".clone())?
+        let base = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let local = s_load_identity(store.clone())?.public.clone()
+
+        // S1: lane forks base; main and lane refs advance independently.
+        let l1 = bline.engine.lane_create(store.clone(), "lane_a".clone(), .None, .None)?
+        assert l1.base == base.id
+        assert s_load_head_lane(store.clone(), "lane_a".clone())? == .Some(base.id.clone())
+        assert s_load_head(store.clone())? == .Some(base.id.clone())
+        let cp_a = checkpoint_lane(store.clone(), "agent:checkpoint".clone(), "lane work".clone(), "lane_a".clone())?
+        assert cp_a.parents == [base.id.clone()]
+        assert s_load_head(store.clone())? == .Some(base.id.clone())
+        assert s_load_head_lane(store.clone(), "lane_a".clone())? == .Some(cp_a.id.clone())
+        assert status_lane(store.clone(), "lane_a".clone())?.clean
+        assert log_lane(store.clone(), 10u64, "lane_a".clone())?.total == 2u64
+        assert log(store.clone(), 10u64)?.total == 1u64
+        assert s_load_lane(store.clone(), "lane_missing".clone())? is .None
+        let missing_lane = try {
+            let _x = checkpoint_lane(store.clone(), "agent:checkpoint".clone(), "bad".clone(), "lane_missing".clone())?
+            true
+        }
+        match missing_lane {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "LaneNotFound",
+        }
+
+        // S1: same-lane ref lock -> LaneBusy; another lane succeeds while held.
+        let _l2 = bline.engine.lane_create(store.clone(), "lane_b".clone(), .None, .None)?
+        let held = s_acquire_ref_lock(store.clone(), "lane_a".clone())?
+        let busy = try {
+            let _x = checkpoint_lane(store.clone(), "agent:checkpoint".clone(), "busy".clone(), "lane_a".clone())?
+            true
+        }
+        match busy {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "LaneBusy",
+        }
+        let cp_b = checkpoint_lane(store.clone(), "agent:checkpoint".clone(), "other lane".clone(), "lane_b".clone())?
+        assert cp_b.parents == [base.id.clone()]
+        bline.store.Store.release_lock(held)
+        let cp_a2 = checkpoint_lane(store.clone(), "agent:checkpoint".clone(), "after lock".clone(), "lane_a".clone())?
+        assert cp_a2.parents == [cp_a.id.clone()]
+
+        // S2: registered agent key + lane grant; revoked agent blocked; unauthorized key blocked.
+        let other = bline.identity.identity_from_seeds(p1_seed(7u8), p1_seed(17u8))
+        let lanes = Vec.new<str>()
+        lanes.push("lane_w".clone())
+        let _agent = bline.engine.agent_add(store.clone(), "worker-1".clone(), other.public.clone(), "worker one".clone(), lanes)?
+        let lw = bline.engine.lane_create(store.clone(), "lane_w".clone(), .None, .Some("worker-1".clone()))?
+        assert lw.agent == .Some("worker-1".clone())
+        assert !bline.identity.lane_authorized(lw.clone(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone())
+        let cp_w = checkpoint_lane(store.clone(), "agent:worker-1".clone(), "agent work".clone(), "lane_w".clone())?
+        assert cp_w.parents == [base.id.clone()]
+        let _rev = bline.engine.agent_revoke(store.clone(), "worker-1".clone())?
+        let revoked = try {
+            let _x = checkpoint_lane(store.clone(), "agent:worker-1".clone(), "after revoke".clone(), "lane_w".clone())?
+            true
+        }
+        match revoked {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "RevokedActor",
+        }
+        let keys_only_other = Vec.new<str>()
+        keys_only_other.push(other.public.key_id.clone())
+        let restricted = bline.identity.LaneRecord {
+            version: 1u64,
+            lane_id: "lane_restricted".clone(),
+            base: base.id.clone(),
+            allowed_keys: keys_only_other,
+            agent: .None,
+            worktree: .None,
+            created_at_ms: 1u64,
+        }
+        s_save_lane(store.clone(), restricted)?
+        let denied = try {
+            let _x = checkpoint_lane(store.clone(), "agent:checkpoint".clone(), "denied".clone(), "lane_restricted".clone())?
+            true
+        }
+        match denied {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "KeyNotAuthorized",
+        }
+
+        // S3: claims/leases, overlap conflict, preflight, tombstone release.
+        let c_src = claim_acquire(store.clone(), "main".clone(), local.key_id.clone(), "src".clone(), 60000u64)?
+        let other_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone()
+        let conflict = try {
+            let _x = claim_acquire(store.clone(), "main".clone(), other_key.clone(), "src/a".clone(), 60000u64)?
+            true
+        }
+        match conflict {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "ClaimConflict",
+        }
+        let own_ok = claim_acquire(store.clone(), "main".clone(), local.key_id.clone(), "src/a".clone(), 60000u64)?
+        assert own_ok.claim_id != c_src.claim_id
+        assert claims_list(store.clone(), "main".clone())?.len() == 2u64
+        let pf = try {
+            let _x = claim_preflight(store.clone(), "main".clone(), "src/b".clone(), other_key.clone())?
+            true
+        }
+        match pf {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "ClaimConflict",
+        }
+        let _pf_ok = claim_preflight(store.clone(), "main".clone(), "src/b".clone(), local.key_id.clone())?
+        let blocked_claim = claim_acquire(store.clone(), "main".clone(), other_key.clone(), "blocked".clone(), 60000u64)?
+        let blocked_write = try {
+            let _x = safe_write_file(store.clone(), "blocked/x.txt".clone(), "nope".clone())?
+            true
+        }
+        match blocked_write {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "ClaimConflict",
+        }
+        assert fs_lstat_opt(ws_path(store.clone(), "blocked/x.txt".clone())) is .None
+        let released = claim_release(store.clone(), blocked_claim.claim_id.clone())?
+        assert released.status == "expired"
+        let renewed = try {
+            let _x = claim_renew(store.clone(), blocked_claim.claim_id.clone(), 60000u64)?
+            true
+        }
+        match renewed {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "ClaimExpired",
+        }
+        let steal = claim_acquire(store.clone(), "main".clone(), other_key.clone(), "blocked".clone(), 60000u64)?
+        assert steal.owner_key == other_key
+
+        // S1: lane removal retains objects and refuses main.
+        let _removed = bline.engine.lane_remove(store.clone(), "lane_b".clone(), false)?
+        assert s_load_lane(store.clone(), "lane_b".clone())? is .None
+        assert s_read_checkpoint(store.clone(), cp_b.id.clone())?.payload.lane == "lane_b"
+        let main_remove = try {
+            let _x = bline.engine.lane_remove(store.clone(), "main".clone(), false)?
+            true
+        }
+        match main_remove {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "InvalidArguments",
+        }
+    }
+}

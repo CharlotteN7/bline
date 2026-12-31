@@ -353,6 +353,7 @@ pub fn safe_write_file(
     preflight_path(store.clone(), path.clone())?
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
+    let _claims_ok = claim_preflight_for_path(store.clone(), path.clone())?
     let vault = s_load_vault(store.clone())?
     let restored_res = try {
         let r = bline.mask.restore_text(masked_content.clone(), vault.clone())?
@@ -406,6 +407,7 @@ pub fn safe_delete_file(
     }
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
+    let _claims_ok = claim_preflight_for_path(store.clone(), path.clone())?
     let restore_id = ensure_restore_point_locked(store.clone(), "agent:safe_delete_file".clone(), "pre-delete safety".clone())?
     fs_remove_file(abs)?
     cleanup_empty_dirs(store.clone(), path.clone())?

@@ -54,7 +54,13 @@ There is no agent-callable raw-secret restore and no vault, trust, key, or
 remote-mutation tool. Structured agent skills ship in `.opencode/skills/`.
 
 Operator commands are separate and intentional: `init`, `import-git`,
-`identity`, `trust`, `remote`, and `mcp`. `import-git` is the only operator
+`identity`, `trust`, `remote`, `mcp`, `lane` (`create`/`remove`/`list`),
+`agents` (`add`/`revoke`/`list`), and `claim` (`acquire`/`renew`/`release`/`list`).
+`lane` creates a named per-lane head ref forked from a trusted checkpoint;
+`agents` registers per-agent public keys and lane grants; `claim` manages
+TTL path leases. These P1 swarm primitives are currently operator/engine
+primitives; the closed agent tool set remains the 16 tools listed above.
+`import-git` is the only operator
 command that creates a baseline checkpoint: it adopts the live working tree
 of an existing Git project once, never imports Git history, leaves `.git/`
 and `.gitignore` untouched, and rolls back on failure.
@@ -112,6 +118,10 @@ published for it. Release archives include `README.md`, both licenses, and
 - The local `.bline/` store and vault are not encrypted at rest; they rely on
   filesystem permissions and the tool sandbox. Checkpoints and synced bundles
   contain tracked file content (encrypted only for transport bundles).
+- Per-lane checkpoints and claims are available through the engine/operator
+  CLI (`lane`, `agents`, `claim`), but agent MCP/CLI tools do not yet accept a
+  `lane` field; claims are enforced on main-lane safe writes/deletes, and the
+  separate-UID sandbox/encrypted-at-rest boundary is not implemented yet.
 - Syncing grants trusted recipients access to all tracked workspace content;
   the vault, keys, trust anchors, and config are never synced.
 - The MVP remote is a file-backed shared-directory hub, not a network

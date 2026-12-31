@@ -856,6 +856,7 @@ pub struct CheckpointPayload {
     pub author: CheckpointAuthor,
     pub created_at_ms: u64,
     pub kind: CheckpointKind,
+    pub lane: str,
     pub manifest: str,
     pub message: str,
     pub parents: Vec<str>,
@@ -880,6 +881,7 @@ priv struct PayloadWire {
     priv author: AuthorWire,
     priv created_at_ms: u64,
     priv kind: str,
+    priv lane: str,
     priv manifest: str,
     priv message: str,
     priv parents: Vec<str>,
@@ -922,6 +924,9 @@ pub fn validate_checkpoint_payload(p: CheckpointPayload) -> Option<Error> {
     }
     if p.actor.len() == 0u64 || p.actor.len() > MAX_ACTOR_BYTES || has_nul(p.actor) {
         return .Some(Error.InvalidActor)
+    }
+    if p.lane.len() == 0u64 || p.lane.len() > 64u64 || has_nul(p.lane) {
+        return .Some(Error.InvalidCheckpoint)
     }
     if p.message.len() > MAX_MESSAGE_BYTES {
         return .Some(Error.MessageTooLong)
@@ -972,6 +977,7 @@ priv fn to_payload_wire(p: CheckpointPayload) -> PayloadWire {
         author: to_author_wire(p.author),
         created_at_ms: p.created_at_ms,
         kind: checkpoint_kind_wire(p.kind).clone(),
+        lane: p.lane.clone(),
         manifest: p.manifest.clone(),
         message: p.message.clone(),
         parents: p.parents.clone(),
@@ -987,6 +993,7 @@ priv fn from_payload_wire(w: PayloadWire) -> CheckpointPayload fails { Error } {
         author: from_author_wire(w.author),
         created_at_ms: w.created_at_ms,
         kind: kind,
+        lane: w.lane.clone(),
         manifest: w.manifest.clone(),
         message: w.message.clone(),
         parents: w.parents.clone(),

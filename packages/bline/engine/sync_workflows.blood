@@ -142,6 +142,18 @@ pub fn error_code(e: Error) -> str {
     if e == Error.LimitExceeded {
         return "LimitExceeded".clone()
     }
+    if e == Error.LaneNotFound { return "LaneNotFound".clone() }
+    if e == Error.LaneExists { return "LaneExists".clone() }
+    if e == Error.LaneMismatch { return "LaneMismatch".clone() }
+    if e == Error.LaneNotEmpty { return "LaneNotEmpty".clone() }
+    if e == Error.LaneBusy { return "LaneBusy".clone() }
+    if e == Error.ClaimConflict { return "ClaimConflict".clone() }
+    if e == Error.ClaimHeld { return "ClaimHeld".clone() }
+    if e == Error.ClaimExpired { return "ClaimExpired".clone() }
+    if e == Error.KeyNotAuthorized { return "KeyNotAuthorized".clone() }
+    if e == Error.AgentNotFound { return "AgentNotFound".clone() }
+    if e == Error.RevokedActor { return "RevokedActor".clone() }
+    if e == Error.WorktreeExists { return "WorktreeExists".clone() }
     return "Internal".clone()
 }
 

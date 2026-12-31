@@ -421,7 +421,7 @@ priv fn opt_str(value: Option<str>) -> str {
 }
 
 pub fn retryable_for(code: str) -> bool {
-    if code == "Busy" || code == "UnknownToken" || code == "MergeInProgress" {
+    if code == "Busy" || code == "UnknownToken" || code == "MergeInProgress" || code == "LaneBusy" || code == "ClaimConflict" || code == "ClaimExpired" {
         return true
     }
     return false
@@ -436,6 +436,15 @@ pub fn hint_for(code: str) -> str {
     }
     if code == "Busy" {
         return "Another bline operation is in progress; retry after it finishes.".clone()
+    }
+    if code == "LaneBusy" {
+        return "Another checkpoint is advancing this lane; retry after it finishes.".clone()
+    }
+    if code == "ClaimConflict" {
+        return "Another agent holds a conflicting path claim; retry after it is released or expires.".clone()
+    }
+    if code == "KeyNotAuthorized" || code == "RevokedActor" {
+        return "Use a lane-authorized, active agent key and matching actor.".clone()
     }
     if code == "InvalidArguments" {
         return "Check the arguments against the tool's input schema.".clone()

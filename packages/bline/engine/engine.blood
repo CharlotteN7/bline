@@ -30,6 +30,18 @@ pub enum Error {
     AmbiguousPeerTip,
     AmbiguousMergeBase,
     Busy,
+    LaneNotFound,
+    LaneExists,
+    LaneMismatch,
+    LaneNotEmpty,
+    LaneBusy,
+    ClaimConflict,
+    ClaimHeld,
+    ClaimExpired,
+    KeyNotAuthorized,
+    AgentNotFound,
+    RevokedActor,
+    WorktreeExists,
     InvalidSignature,
     UntrustedAuthor,
     RevokedAuthor,
@@ -270,6 +282,15 @@ pub struct LogResult {
     pub truncated: bool,
 }
 
+@derive(std.Json)
+priv struct ClaimIdBasis {
+    priv lane_id: str,
+    priv path_prefix: str,
+    priv owner_key: str,
+    priv created_at_ms: u64,
+    priv salt: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Store/FS error wrappers
 // ---------------------------------------------------------------------------
@@ -412,9 +433,9 @@ pub fn s_list_checkpoint_ids(store: bline.store.Store) -> Vec<str> needs { std.s
     }
 }
 
-pub fn s_load_head(store: bline.store.Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+pub fn s_load_head_lane(store: bline.store.Store, lane_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
     let res = try {
-        bline.store.Store.load_head(store)?
+        bline.store.Store.load_head_lane(store, lane_id)?
     }
     return match res {
         .Ok(v) => v,
@@ -422,14 +443,22 @@ pub fn s_load_head(store: bline.store.Store) -> Option<str> needs { std.sys.Fs }
     }
 }
 
-pub fn s_set_head(store: bline.store.Store, id: str) needs { std.sys.Fs } fails { Error } {
+pub fn s_load_head(store: bline.store.Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    return s_load_head_lane(store, "main".clone())?
+}
+
+pub fn s_set_head_lane(store: bline.store.Store, lane_id: str, id: str) needs { std.sys.Fs } fails { Error } {
     let res = try {
-        bline.store.Store.set_head(store, id)?
+        bline.store.Store.set_head_lane(store, lane_id, id)?
     }
     return match res {
         .Ok(_) => (),
         .Err(e) => fail map_store_error(e),
     }
+}
+
+pub fn s_set_head(store: bline.store.Store, id: str) needs { std.sys.Fs } fails { Error } {
+    s_set_head_lane(store, "main".clone(), id)?
 }
 
 pub fn s_load_vault(store: bline.store.Store) -> bline.mask.Vault needs { std.sys.Fs } fails { Error } {
@@ -688,6 +717,122 @@ pub fn s_acquire_lock(store: bline.store.Store) -> bline.store.StoreLock needs {
     }
     match res {
         .Ok(l) => l,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_acquire_ref_lock(store: bline.store.Store, lane_id: str) -> bline.store.StoreLock needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        let l = bline.store.Store.acquire_ref_lock(store, lane_id)?
+        l
+    }
+    match res {
+        .Ok(l) => l,
+        .Err(e) => {
+            if e == bline.store.Error.Busy {
+                fail Error.LaneBusy
+            }
+            fail map_store_error(e)
+        },
+    }
+}
+
+pub fn s_load_lane(store: bline.store.Store, lane_id: str) -> Option<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_lane(store, lane_id)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_agent(store: bline.store.Store, agent_id: str) -> Option<bline.identity.AgentRecord> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_agent(store, agent_id)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_lane(store: bline.store.Store, lane: bline.identity.LaneRecord) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_lane(store, lane)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_list_lanes(store: bline.store.Store) -> Vec<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.list_lanes(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_delete_lane(store: bline.store.Store, lane_id: str) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.delete_lane(store, lane_id)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_agent(store: bline.store.Store, agent: bline.identity.AgentRecord) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_agent(store, agent)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_list_agents(store: bline.store.Store) -> Vec<bline.identity.AgentRecord> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.list_agents(store)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_load_claim(store: bline.store.Store, claim_id: str) -> Option<bline.store.Claim> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_claim(store, claim_id)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_claim(store: bline.store.Store, claim: bline.store.Claim) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_claim(store, claim)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_list_claims(store: bline.store.Store) -> Vec<bline.store.Claim> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.list_claims(store)?
+    }
+    return match res {
+        .Ok(v) => v,
         .Err(e) => fail map_store_error(e),
     }
 }
@@ -1071,6 +1216,20 @@ pub fn commit_checkpoint_record(
     manifest: bline.snapshot.Manifest,
     created_at_ms: u64,
 ) -> bline.snapshot.SignedCheckpoint needs { std.sys.Fs } fails { Error } {
+    return commit_checkpoint_record_lane(store, identity, actor, message, kind, parents, manifest, created_at_ms, "main".clone())?
+}
+
+pub fn commit_checkpoint_record_lane(
+    store: bline.store.Store,
+    identity: bline.identity.IdentityRecord,
+    actor: str,
+    message: str,
+    kind: bline.snapshot.CheckpointKind,
+    parents: Vec<str>,
+    manifest: bline.snapshot.Manifest,
+    created_at_ms: u64,
+    lane_id: str,
+) -> bline.snapshot.SignedCheckpoint needs { std.sys.Fs } fails { Error } {
     let manifest_id_opt = bline.snapshot.manifest_id(manifest.clone()) ?? ""
     if manifest_id_opt.len() == 0u64 {
         fail Error.CorruptStore
@@ -1088,6 +1247,7 @@ pub fn commit_checkpoint_record(
         message: message.clone(),
         created_at_ms: created_at_ms,
         kind: kind,
+        lane: lane_id.clone(),
     }
     let sc_res = try {
         bline.identity.sign_checkpoint(identity, payload.clone())?
@@ -1104,7 +1264,7 @@ pub fn commit_checkpoint_record(
         .Ok(v) => v,
         .Err(e) => fail map_identity_error(e),
     }
-    s_set_head(store, cid)?
+    s_set_head_lane(store, lane_id, cid)?
     return sc
 }
 
@@ -1114,8 +1274,18 @@ pub fn create_checkpoint_locked(
     message: str,
     requested_kind: bline.snapshot.CheckpointKind,
 ) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return create_checkpoint_locked_lane(store, actor, message, requested_kind, "main".clone())?
+}
+
+pub fn create_checkpoint_locked_lane(
+    store: bline.store.Store,
+    actor: str,
+    message: str,
+    requested_kind: bline.snapshot.CheckpointKind,
+    lane_id: str,
+) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let scan = scan_workspace(store.clone(), true)?
-    return create_checkpoint_with_scan_locked(store, actor, message, requested_kind, scan, true)?
+    return create_checkpoint_with_scan_locked_lane(store, actor, message, requested_kind, scan, true, lane_id)?
 }
 
 pub fn create_checkpoint_with_scan_locked(
@@ -1126,10 +1296,57 @@ pub fn create_checkpoint_with_scan_locked(
     scan: ScanResult,
     save_cache: bool,
 ) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return create_checkpoint_with_scan_locked_lane(store, actor, message, requested_kind, scan, save_cache, "main".clone())?
+}
+
+priv fn authorize_lane_checkpoint(
+    store: bline.store.Store,
+    lane_id: str,
+    actor: str,
+    author_key_id: str,
+) needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id == "main" {
+        return
+    }
+    let lane_opt = s_load_lane(store.clone(), lane_id.clone())?
+    let .Some(lane) = lane_opt else { fail Error.LaneNotFound }
+    if !bline.identity.lane_authorized(lane.clone(), author_key_id.clone()) {
+        fail Error.KeyNotAuthorized
+    }
+    if lane.agent is .Some(aid) {
+        let agent_opt = s_load_agent(store, aid.clone())?
+        let .Some(agent) = agent_opt else { fail Error.AgentNotFound }
+        if agent.status == "revoked" {
+            fail Error.RevokedActor
+        }
+        if !bline.identity.agent_lane_granted(agent.clone(), lane_id.clone()) {
+            fail Error.KeyNotAuthorized
+        }
+        let prefixed = "agent:".clone()
+        prefixed.push(aid.clone())
+        if actor != aid && actor != prefixed {
+            fail Error.KeyNotAuthorized
+        }
+    }
+}
+
+pub fn create_checkpoint_with_scan_locked_lane(
+    store: bline.store.Store,
+    actor: str,
+    message: str,
+    requested_kind: bline.snapshot.CheckpointKind,
+    scan: ScanResult,
+    save_cache: bool,
+    lane_id: str,
+) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let config = s_load_config(store.clone())?
     verify_actor_message(config.limits.clone(), actor.clone(), message.clone())?
     let identity = s_load_identity(store.clone())?
-    let head = s_load_head(store.clone())?
+    authorize_lane_checkpoint(store.clone(), lane_id.clone(), actor.clone(), identity.public.key_id.clone())?
+    let head = s_load_head_lane(store.clone(), lane_id.clone())?
     let effective_kind = if head is .None { bline.snapshot.CheckpointKind.Initial } else { requested_kind }
     for b in scan.blobs.clone() {
         if !s_has_object(store.clone(), b.id.clone())? {
@@ -1144,7 +1361,7 @@ pub fn create_checkpoint_with_scan_locked(
         parents.push(h)
     }
     let now_ms = clock_now_ms()
-    let sc = commit_checkpoint_record(store.clone(), identity, actor.clone(), message.clone(), effective_kind, parents, scan.manifest.clone(), now_ms)?
+    let sc = commit_checkpoint_record_lane(store.clone(), identity, actor.clone(), message.clone(), effective_kind, parents, scan.manifest.clone(), now_ms, lane_id.clone())?
     let id = bline.identity.require_verified_checkpoint_id(sc.clone()) ?? ""
     if id.len() == 0u64 {
         fail Error.InvalidSignature
@@ -1170,21 +1387,353 @@ pub fn create_checkpoint_with_scan_locked(
     }
 }
 
-pub fn checkpoint(store: bline.store.Store, actor: str, message: str) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn checkpoint_lane(store: bline.store.Store, actor: str, message: str, lane_id: str) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id != "main" {
+        if s_load_lane(store.clone(), lane_id.clone())? is .None {
+            fail Error.LaneNotFound
+        }
+    }
     if merge_pending(store.clone())? {
         fail Error.MergeInProgress
     }
-    let lock = s_acquire_lock(store.clone())?
+    let lock = s_acquire_ref_lock(store.clone(), lane_id.clone())?
     defer bline.store.Store.release_lock(lock)
-    return create_checkpoint_locked(store, actor, message, bline.snapshot.CheckpointKind.Manual)?
+    return create_checkpoint_locked_lane(store, actor, message, bline.snapshot.CheckpointKind.Manual, lane_id)?
+}
+
+pub fn checkpoint(store: bline.store.Store, actor: str, message: str) -> CheckpointInfo needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return checkpoint_lane(store, actor, message, "main".clone())?
 }
 
 // ---------------------------------------------------------------------------
 // Status and log
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Lane and agent provisioning (operator/engine primitives)
+// ---------------------------------------------------------------------------
+
+pub fn lane_create(
+    store: bline.store.Store,
+    lane_id: str,
+    base: Option<str>,
+    agent_id: Option<str>,
+) -> bline.identity.LaneRecord needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) || lane_id == "main" {
+        fail Error.InvalidArguments
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    if s_load_lane(store.clone(), lane_id.clone())? is .Some(_) {
+        fail Error.LaneExists
+    }
+    let base_id = if base is .Some(b) {
+        b.clone()
+    } else {
+        let head_opt = s_load_head(store.clone())?
+        let .Some(h) = head_opt else { fail Error.MissingCheckpoint }
+        h.clone()
+    }
+    let _base_sc = require_trusted_checkpoint(store.clone(), base_id.clone())?
+    let local = s_load_identity(store.clone())?
+    let keys = Vec.new<str>()
+    keys.push(local.public.key_id.clone())
+    let mut_agent: Option<str> = .None
+    if agent_id is .Some(aid) {
+        let agent_opt = s_load_agent(store.clone(), aid.clone())?
+        let .Some(agent) = agent_opt else { fail Error.AgentNotFound }
+        if agent.status == "revoked" {
+            fail Error.RevokedActor
+        }
+        if !bline.identity.agent_lane_granted(agent.clone(), lane_id.clone()) {
+            fail Error.KeyNotAuthorized
+        }
+        keys.push(agent.key_id.clone())
+        mut_agent = .Some(aid.clone())
+    }
+    keys.sort()
+    let dedup = Vec.new<str>()
+    for k in keys.clone() {
+        if dedup.len() == 0u64 || dedup[dedup.len() - 1u64] != k {
+            dedup.push(k.clone())
+        }
+    }
+    let rec = bline.identity.LaneRecord {
+        version: 1u64,
+        lane_id: lane_id.clone(),
+        base: base_id.clone(),
+        allowed_keys: dedup,
+        agent: mut_agent,
+        worktree: .None,
+        created_at_ms: clock_now_ms(),
+    }
+    s_save_lane(store.clone(), rec.clone())?
+    s_set_head_lane(store, lane_id.clone(), base_id.clone())?
+    return rec
+}
+
+pub fn lane_remove(store: bline.store.Store, lane_id: str, prune_worktree: bool) -> bline.identity.LaneRecord needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) || lane_id == "main" {
+        fail Error.InvalidArguments
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let lane_opt = s_load_lane(store.clone(), lane_id.clone())?
+    let .Some(lane) = lane_opt else { fail Error.LaneNotFound }
+    if lane.worktree is .Some(_w) && !prune_worktree {
+        fail Error.LaneNotEmpty
+    }
+    s_delete_lane(store, lane_id)?
+    return lane
+}
+
+pub fn lane_list(store: bline.store.Store) -> Vec<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
+    return s_list_lanes(store)?
+}
+
+pub fn agent_add(
+    store: bline.store.Store,
+    agent_id: str,
+    public: bline.identity.IdentityPublic,
+    label: str,
+    lanes: Vec<str>,
+) -> bline.identity.AgentRecord needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(agent_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    if s_load_agent(store.clone(), agent_id.clone())? is .Some(_) {
+        fail Error.AlreadyExists
+    }
+    let sorted_lanes = lanes.clone()
+    sorted_lanes.sort()
+    let rec = bline.identity.AgentRecord {
+        version: 1u64,
+        agent_id: agent_id.clone(),
+        key_id: public.key_id.clone(),
+        signing_key: public.signing_key.clone(),
+        encryption_key: public.encryption_key.clone(),
+        label: label.clone(),
+        status: "active".clone(),
+        lanes: sorted_lanes,
+    }
+    s_save_agent(store, rec.clone())?
+    return rec
+}
+
+pub fn agent_revoke(store: bline.store.Store, agent_id: str) -> bline.identity.AgentRecord needs { std.sys.Fs } fails { Error } {
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let agent_opt = s_load_agent(store.clone(), agent_id.clone())?
+    let .Some(agent) = agent_opt else { fail Error.AgentNotFound }
+    if agent.status == "revoked" {
+        fail Error.RevokedActor
+    }
+    let next = bline.identity.AgentRecord {
+        version: agent.version,
+        agent_id: agent.agent_id.clone(),
+        key_id: agent.key_id.clone(),
+        signing_key: agent.signing_key.clone(),
+        encryption_key: agent.encryption_key.clone(),
+        label: agent.label.clone(),
+        status: "revoked".clone(),
+        lanes: agent.lanes.clone(),
+    }
+    s_save_agent(store.clone(), next.clone())?
+    return next
+}
+
+pub fn agent_list(store: bline.store.Store) -> Vec<bline.identity.AgentRecord> needs { std.sys.Fs } fails { Error } {
+    return s_list_agents(store)?
+}
+
+// ---------------------------------------------------------------------------
+// Path claims / leases (P1 swarm coordination)
+// ---------------------------------------------------------------------------
+
+pub fn claim_prefixes_overlap(a: str, b: str) -> bool {
+    if a.len() == 0u64 || b.len() == 0u64 {
+        return true
+    }
+    if a == b {
+        return true
+    }
+    let a_prefix = a.clone()
+    a_prefix.push("/")
+    if b.starts_with(a_prefix.clone()) {
+        return true
+    }
+    let b_prefix = b.clone()
+    b_prefix.push("/")
+    if a.starts_with(b_prefix.clone()) {
+        return true
+    }
+    return false
+}
+
+pub fn claim_acquire(
+    store: bline.store.Store,
+    lane_id: str,
+    owner_key: str,
+    path_prefix: str,
+    ttl_ms: u64,
+) -> bline.store.Claim needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) || !bline.snapshot.is_lower_hex(owner_key.clone(), 64u64) || ttl_ms == 0u64 {
+        fail Error.InvalidArguments
+    }
+    if path_prefix.len() > 0u64 {
+        if !bline.snapshot.is_safe_path(path_prefix.clone()) {
+            fail Error.InvalidPath
+        }
+    }
+    if lane_id != "main" {
+        if s_load_lane(store.clone(), lane_id.clone())? is .None {
+            fail Error.LaneNotFound
+        }
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let now = clock_now_ms()
+    let all = s_list_claims(store.clone())?
+    for c in all.clone() {
+        if c.status == "held" && c.owner_lane == lane_id && c.renew_at_ms > now &&
+            claim_prefixes_overlap(c.path_prefix.clone(), path_prefix.clone()) && c.owner_key != owner_key {
+            fail Error.ClaimConflict
+        }
+    }
+    let basis = ClaimIdBasis {
+        lane_id: lane_id.clone(),
+        path_prefix: path_prefix.clone(),
+        owner_key: owner_key.clone(),
+        created_at_ms: now,
+        salt: all.len(),
+    }
+    let id = bline.snapshot.hex_encode(std.hash.blake3(std.bytes.of_str(std.json.encode(basis))))
+    let claim = bline.store.Claim {
+        version: 1u64,
+        claim_id: id,
+        path_prefix: path_prefix.clone(),
+        owner_key: owner_key.clone(),
+        owner_lane: lane_id.clone(),
+        ttl_ms: ttl_ms,
+        created_at_ms: now,
+        renew_at_ms: now + ttl_ms,
+        status: "held".clone(),
+    }
+    s_save_claim(store, claim.clone())?
+    return claim
+}
+
+pub fn claim_renew(store: bline.store.Store, claim_id: str, ttl_ms: u64) -> bline.store.Claim needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if ttl_ms == 0u64 {
+        fail Error.InvalidArguments
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let claim_opt = s_load_claim(store.clone(), claim_id.clone())?
+    let .Some(c) = claim_opt else { fail Error.ClaimExpired }
+    let now = clock_now_ms()
+    if c.status != "held" || c.renew_at_ms <= now {
+        fail Error.ClaimExpired
+    }
+    let next = bline.store.Claim {
+        version: c.version,
+        claim_id: c.claim_id.clone(),
+        path_prefix: c.path_prefix.clone(),
+        owner_key: c.owner_key.clone(),
+        owner_lane: c.owner_lane.clone(),
+        ttl_ms: ttl_ms,
+        created_at_ms: c.created_at_ms,
+        renew_at_ms: now + ttl_ms,
+        status: "held".clone(),
+    }
+    s_save_claim(store.clone(), next.clone())?
+    return next
+}
+
+pub fn claim_release(store: bline.store.Store, claim_id: str) -> bline.store.Claim needs { std.sys.Fs } fails { Error } {
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let claim_opt = s_load_claim(store.clone(), claim_id.clone())?
+    let .Some(c) = claim_opt else { fail Error.ClaimExpired }
+    let next = bline.store.Claim {
+        version: c.version,
+        claim_id: c.claim_id.clone(),
+        path_prefix: c.path_prefix.clone(),
+        owner_key: c.owner_key.clone(),
+        owner_lane: c.owner_lane.clone(),
+        ttl_ms: c.ttl_ms,
+        created_at_ms: c.created_at_ms,
+        renew_at_ms: c.renew_at_ms,
+        status: "expired".clone(),
+    }
+    s_save_claim(store.clone(), next.clone())?
+    return next
+}
+
+pub fn claims_list(store: bline.store.Store, lane_id: str) -> Vec<bline.store.Claim> needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id != "main" {
+        if s_load_lane(store.clone(), lane_id.clone())? is .None {
+            fail Error.LaneNotFound
+        }
+    }
+    let out = Vec.new<bline.store.Claim>()
+    for c in s_list_claims(store)? {
+        if c.owner_lane == lane_id {
+            out.push(c.clone())
+        }
+    }
+    return out
+}
+
+pub fn claim_preflight(
+    store: bline.store.Store,
+    lane_id: str,
+    path: str,
+    owner_key: str,
+) -> Option<()> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    let now = clock_now_ms()
+    for c in s_list_claims(store)? {
+        if c.status == "held" && c.owner_lane == lane_id && c.renew_at_ms > now &&
+            claim_prefixes_overlap(c.path_prefix.clone(), path.clone()) && c.owner_key != owner_key {
+            fail Error.ClaimConflict
+        }
+    }
+    return .Some(())
+}
+
+pub fn claim_preflight_for_path(
+    store: bline.store.Store,
+    path: str,
+) -> Option<()> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let local = s_load_identity(store.clone())?
+    return claim_preflight(store, "main".clone(), path, local.public.key_id.clone())?
+}
+
 pub fn status(store: bline.store.Store) -> StatusResult needs { std.sys.Fs } fails { Error } {
-    let head = s_load_head(store.clone())?
+    return status_lane(store, "main".clone())?
+}
+
+pub fn status_lane(store: bline.store.Store, lane_id: str) -> StatusResult needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id != "main" {
+        if s_load_lane(store.clone(), lane_id.clone())? is .None {
+            fail Error.LaneNotFound
+        }
+    }
+    let head = s_load_head_lane(store.clone(), lane_id.clone())?
     let local = s_load_identity(store.clone())?
     let scan = scan_workspace(store.clone(), true)?
     let head_manifest = if head is .Some(h) { read_checkpoint_manifest(store.clone(), h)? } else { bline.snapshot.Manifest.empty() }
@@ -1219,7 +1768,19 @@ pub fn status(store: bline.store.Store) -> StatusResult needs { std.sys.Fs } fai
 }
 
 pub fn log(store: bline.store.Store, limit: u64) -> LogResult needs { std.sys.Fs } fails { Error } {
-    let head = s_load_head(store.clone())?
+    return log_lane(store, limit, "main".clone())?
+}
+
+pub fn log_lane(store: bline.store.Store, limit: u64, lane_id: str) -> LogResult needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id != "main" {
+        if s_load_lane(store.clone(), lane_id.clone())? is .None {
+            fail Error.LaneNotFound
+        }
+    }
+    let head = s_load_head_lane(store.clone(), lane_id.clone())?
     let all_ids = s_list_checkpoint_ids(store.clone())?
     let refs = Vec.new<bline.snapshot.CheckpointRef>()
     let cps = Vec.new<bline.snapshot.SignedCheckpoint>()

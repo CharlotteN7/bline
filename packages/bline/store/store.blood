@@ -121,6 +121,67 @@ pub fn Store.head_path(store: Store) -> str {
     return std.path.join(std.path.join(Store.bline_dir(store), "refs"), "head")
 }
 
+pub fn Store.refs_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "refs")
+}
+
+pub fn Store.lanes_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "lanes")
+}
+
+pub fn Store.lane_path(store: Store, lane_id: str) -> str {
+    let name = lane_id.clone()
+    name.push(".json")
+    return std.path.join(Store.lanes_dir(store), name)
+}
+
+pub fn Store.lane_ref_path(store: Store, lane_id: str) -> str {
+    let refs = std.path.join(Store.refs_dir(store), "lanes")
+    let lane_dir = std.path.join(refs, lane_id.clone())
+    return std.path.join(lane_dir, "head")
+}
+
+pub fn Store.locks_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "locks")
+}
+
+pub fn Store.ref_lock_path(store: Store, lane_id: str) -> str {
+    let name = "ref-".clone()
+    name.push(lane_id.clone())
+    return std.path.join(Store.locks_dir(store), name)
+}
+
+pub fn Store.meta_lock_path(store: Store) -> str {
+    return std.path.join(Store.locks_dir(store), "meta")
+}
+
+pub fn Store.agents_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "agents")
+}
+
+pub fn Store.agent_path(store: Store, agent_id: str) -> str {
+    let name = agent_id.clone()
+    name.push(".json")
+    return std.path.join(Store.agents_dir(store), name)
+}
+
+pub fn Store.claims_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "claims")
+}
+
+pub fn Store.claim_path(store: Store, claim_id: str) -> str {
+    let name = claim_id.clone()
+    name.push(".json")
+    return std.path.join(Store.claims_dir(store), name)
+}
+
+pub fn Store.lane_merge_path(store: Store, lane_id: str) -> str {
+    let dir = std.path.join(Store.bline_dir(store), "merge")
+    let name = lane_id.clone()
+    name.push(".json")
+    return std.path.join(dir, name)
+}
+
 pub fn Store.vault_path(store: Store) -> str {
     return std.path.join(Store.bline_dir(store), "vault.json")
 }
@@ -338,6 +399,30 @@ pub fn Store.release_lock(lock: StoreLock) needs { std.sys.Fs } {
     }
 }
 
+pub fn Store.acquire_meta_lock(store: Store) -> StoreLock needs { std.sys.Fs } fails { Error } {
+    ensure_dir(Store.locks_dir(store))?
+    return Store.acquire_lock(store)?
+}
+
+pub fn Store.acquire_ref_lock(store: Store, lane_id: str) -> StoreLock needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArgument
+    }
+    ensure_dir(Store.locks_dir(store))?
+    let path = Store.ref_lock_path(store, lane_id)
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        std.sys.OpenHow.ReadWriteCreateNew,
+        FILE_MODE,
+    )
+    let fd: std.os.Fd = match open_res {
+        .Ok(f) => f,
+        .Err(_e) => fail Error.Busy,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    return StoreLock { marker_path: path }
+}
+
 // ---------------------------------------------------------------------------
 // Initialization and config
 // ---------------------------------------------------------------------------
@@ -355,6 +440,12 @@ pub fn init_store(workspace: str) -> Store needs { std.sys.Fs, std.sys.Random } 
     ensure_dir(std.path.join(root, "keys"))?
     ensure_dir(std.path.join(root, "remotes"))?
     ensure_dir(std.path.join(root, "tmp"))?
+    ensure_dir(std.path.join(root, "refs"))?
+    ensure_dir(std.path.join(std.path.join(root, "refs"), "lanes"))?
+    ensure_dir(std.path.join(root, "lanes"))?
+    ensure_dir(std.path.join(root, "agents"))?
+    ensure_dir(std.path.join(root, "claims"))?
+    ensure_dir(std.path.join(root, "locks"))?
     // Generate Ed25519 + X25519 key material from host CSPRNG.
     let random_inner = try {
         let b = std.sys.Random.bytes(64u64)?
@@ -723,25 +814,56 @@ pub fn Store.list_checkpoint_ids(store: Store) -> Vec<str> needs { std.sys.Fs } 
     return out
 }
 
+pub fn Store.load_head_lane(store: Store, lane_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArgument
+    }
+    let lane_path = Store.lane_ref_path(store.clone(), lane_id.clone())
+    if exists_check(lane_path.clone())? {
+        let text = read_string(lane_path)?
+        let id = text.trim().clone()
+        if !bline.snapshot.is_lower_hex(id.clone(), 64u64) {
+            fail Error.CorruptStore
+        }
+        return .Some(id)
+    }
+    if lane_id == "main" {
+        let legacy = Store.head_path(store)
+        if exists_check(legacy.clone())? == false {
+            return .None
+        }
+        let text = read_string(legacy)?
+        let id = text.trim().clone()
+        if !bline.snapshot.is_lower_hex(id.clone(), 64u64) {
+            fail Error.CorruptStore
+        }
+        return .Some(id)
+    }
+    return .None
+}
+
+pub fn Store.set_head_lane(store: Store, lane_id: str, id: str) needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(id.clone(), 64u64) || !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArgument
+    }
+    let lane_path = Store.lane_ref_path(store.clone(), lane_id.clone())
+    let refs = Store.refs_dir(store.clone())
+    let lanes_root = std.path.join(refs, "lanes")
+    let lane_dir = std.path.join(lanes_root, lane_id.clone())
+    ensure_dir(lane_dir)?
+    ensure_dir(Store.refs_dir(store.clone()))?
+    atomic_write_string(lane_path, id.clone())?
+    if lane_id == "main" {
+        atomic_write_string(Store.head_path(store), id)?
+    }
+}
+
 pub fn Store.load_head(store: Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
-    let path = Store.head_path(store)
-    if exists_check(path)? == false {
-        return .None
-    }
-    let text = read_string(path)?
-    let id = text.trim().clone()
-    if !bline.snapshot.is_lower_hex(id.clone(), 64u64) {
-        fail Error.CorruptStore
-    }
-    return .Some(id)
+    return Store.load_head_lane(store, "main".clone())?
 }
 
 pub fn Store.set_head(store: Store, id: str) needs { std.sys.Fs } fails { Error } {
-    if !bline.snapshot.is_lower_hex(id, 64u64) {
-        fail Error.InvalidArgument
-    }
-    ensure_dir(std.path.join(Store.bline_dir(store), "refs"))?
-    atomic_write_string(Store.head_path(store), id.clone())?
+    Store.set_head_lane(store, "main".clone(), id)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,6 +1377,203 @@ pub fn Store.save_merge_state(store: Store, state: MergeState) needs { std.sys.F
 
 pub fn Store.clear_merge_state(store: Store) needs { std.sys.Fs } fails { Error } {
     remove_if_exists(Store.merge_path(store))?
+}
+
+// ---------------------------------------------------------------------------
+// Lanes, agent registry, and path claims (P1 swarm primitives)
+// ---------------------------------------------------------------------------
+
+pub fn Store.load_lane(store: Store, lane_id: str) -> Option<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArgument
+    }
+    if lane_id == "main" {
+        return .None
+    }
+    let path = Store.lane_path(store, lane_id)
+    if exists_check(path.clone())? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let rec: bline.identity.LaneRecord = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if bline.identity.validate_lane_record(rec.clone()) is .Some(err) {
+        if err == bline.identity.Error.InvalidRecord {
+            fail Error.InvalidRecord
+        }
+        fail Error.CorruptStore
+    }
+    if std.json.encode(rec.clone()) != text {
+        fail Error.CorruptStore
+    }
+    return .Some(rec)
+}
+
+pub fn Store.save_lane(store: Store, lane: bline.identity.LaneRecord) needs { std.sys.Fs } fails { Error } {
+    if bline.identity.validate_lane_record(lane.clone()) is .Some(_e) {
+        fail Error.InvalidRecord
+    }
+    ensure_dir(Store.lanes_dir(store.clone()))?
+    atomic_write_string(Store.lane_path(store, lane.lane_id.clone()), std.json.encode(lane))?
+}
+
+pub fn Store.list_lanes(store: Store) -> Vec<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<bline.identity.LaneRecord>()
+    let dir = Store.lanes_dir(store.clone())
+    if exists_check(dir.clone())? == false {
+        return out
+    }
+    for name in list_names(dir)? {
+        if name.ends_with(".json") && name.len() > 5u64 {
+            let lane_id = name[0u64..name.len() - 5u64].clone()
+            let loaded = Store.load_lane(store.clone(), lane_id)?
+            if loaded is .Some(rec) {
+                out.push(rec)
+            }
+        }
+    }
+    return out
+}
+
+pub fn Store.delete_lane(store: Store, lane_id: str) needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) || lane_id == "main" {
+        fail Error.InvalidArgument
+    }
+    remove_if_exists(Store.lane_path(store.clone(), lane_id.clone()))?
+    remove_if_exists(Store.lane_ref_path(store, lane_id))?
+}
+
+pub fn Store.load_agent(store: Store, agent_id: str) -> Option<bline.identity.AgentRecord> needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(agent_id.clone()) {
+        fail Error.InvalidArgument
+    }
+    let path = Store.agent_path(store, agent_id)
+    if exists_check(path.clone())? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let rec: bline.identity.AgentRecord = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if bline.identity.validate_agent_record(rec.clone()) is .Some(_e) {
+        fail Error.CorruptStore
+    }
+    if std.json.encode(rec.clone()) != text {
+        fail Error.CorruptStore
+    }
+    return .Some(rec)
+}
+
+pub fn Store.save_agent(store: Store, agent: bline.identity.AgentRecord) needs { std.sys.Fs } fails { Error } {
+    if bline.identity.validate_agent_record(agent.clone()) is .Some(_e) {
+        fail Error.InvalidRecord
+    }
+    ensure_dir(Store.agents_dir(store.clone()))?
+    atomic_write_string(Store.agent_path(store, agent.agent_id.clone()), std.json.encode(agent))?
+}
+
+pub fn Store.list_agents(store: Store) -> Vec<bline.identity.AgentRecord> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<bline.identity.AgentRecord>()
+    let dir = Store.agents_dir(store.clone())
+    if exists_check(dir.clone())? == false {
+        return out
+    }
+    for name in list_names(dir)? {
+        if name.ends_with(".json") && name.len() > 5u64 {
+            let agent_id = name[0u64..name.len() - 5u64].clone()
+            let loaded = Store.load_agent(store.clone(), agent_id)?
+            if loaded is .Some(rec) {
+                out.push(rec)
+            }
+        }
+    }
+    return out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Claim {
+    pub version: u64,
+    pub claim_id: str,
+    pub path_prefix: str,
+    pub owner_key: str,
+    pub owner_lane: str,
+    pub ttl_ms: u64,
+    pub created_at_ms: u64,
+    pub renew_at_ms: u64,
+    pub status: str,
+}
+
+pub fn validate_claim(claim: Claim) -> Option<Error> {
+    if claim.version != 1u64 || !bline.snapshot.is_lower_hex(claim.claim_id.clone(), 64u64) {
+        return .Some(Error.InvalidRecord)
+    }
+    if claim.path_prefix.len() > 0u64 && !bline.snapshot.is_safe_path(claim.path_prefix.clone()) {
+        return .Some(Error.InvalidRecord)
+    }
+    if !bline.snapshot.is_lower_hex(claim.owner_key.clone(), 64u64) || !bline.identity.valid_id_token(claim.owner_lane.clone()) {
+        return .Some(Error.InvalidRecord)
+    }
+    if claim.ttl_ms == 0u64 || claim.renew_at_ms < claim.created_at_ms {
+        return .Some(Error.InvalidRecord)
+    }
+    if claim.status != "held" && claim.status != "expired" {
+        return .Some(Error.InvalidRecord)
+    }
+    return .None
+}
+
+pub fn Store.load_claim(store: Store, claim_id: str) -> Option<Claim> needs { std.sys.Fs } fails { Error } {
+    if !bline.snapshot.is_lower_hex(claim_id.clone(), 64u64) {
+        fail Error.InvalidArgument
+    }
+    let path = Store.claim_path(store, claim_id)
+    if exists_check(path.clone())? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let rec: Claim = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if validate_claim(rec.clone()) is .Some(err) {
+        fail err
+    }
+    if std.json.encode(rec.clone()) != text {
+        fail Error.CorruptStore
+    }
+    return .Some(rec)
+}
+
+pub fn Store.save_claim(store: Store, claim: Claim) needs { std.sys.Fs } fails { Error } {
+    if validate_claim(claim.clone()) is .Some(err) {
+        fail err
+    }
+    ensure_dir(Store.claims_dir(store.clone()))?
+    atomic_write_string(Store.claim_path(store, claim.claim_id.clone()), std.json.encode(claim))?
+}
+
+pub fn Store.list_claims(store: Store) -> Vec<Claim> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<Claim>()
+    let dir = Store.claims_dir(store.clone())
+    if exists_check(dir.clone())? == false {
+        return out
+    }
+    for name in list_names(dir)? {
+        if name.len() == 69u64 && name.ends_with(".json") {
+            let claim_id = name[0u64..64u64].clone()
+            let loaded = Store.load_claim(store.clone(), claim_id)?
+            if loaded is .Some(rec) {
+                out.push(rec)
+            }
+        }
+    }
+    return out
 }
 
 // ---------------------------------------------------------------------------

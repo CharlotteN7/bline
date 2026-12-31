@@ -380,6 +380,134 @@ pub fn parse_trust_status(wire: str) -> Option<TrustStatus> {
     return .None
 }
 
+// ---------------------------------------------------------------------------
+// Swarm lanes and per-agent identities (P1)
+// ---------------------------------------------------------------------------
+
+pub fn valid_id_token(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+/// Lane metadata persisted at `.bline/lanes/<lane_id>.json`.
+@derive(Eq, Show, std.Json)
+pub struct LaneRecord {
+    pub version: u64,
+    pub lane_id: str,
+    pub base: str,
+    pub allowed_keys: Vec<str>,
+    pub agent: Option<str>,
+    pub worktree: Option<str>,
+    pub created_at_ms: u64,
+}
+
+pub fn validate_lane_record(lane: LaneRecord) -> Option<Error> {
+    if lane.version != 1u64 || !valid_id_token(lane.lane_id.clone()) || lane.lane_id == "main" {
+        return .Some(Error.InvalidRecord)
+    }
+    if !bline.snapshot.is_lower_hex(lane.base.clone(), 64u64) {
+        return .Some(Error.InvalidRecord)
+    }
+    let i = 0u64
+    while i < lane.allowed_keys.len() {
+        let k = lane.allowed_keys[i].clone()
+        if !bline.snapshot.is_lower_hex(k.clone(), 64u64) {
+            return .Some(Error.InvalidRecord)
+        }
+        if i > 0u64 && !(lane.allowed_keys[i - 1u64].clone() < k.clone()) {
+            return .Some(Error.InvalidRecord)
+        }
+        i += 1u64
+    }
+    if lane.agent is .Some(a) {
+        if !valid_id_token(a.clone()) {
+            return .Some(Error.InvalidRecord)
+        }
+    }
+    if lane.worktree is .Some(w) {
+        if w.len() == 0u64 || w.len() > 1024u64 {
+            return .Some(Error.InvalidRecord)
+        }
+    }
+    return .None
+}
+
+/// Pure lane authorization: the author key id must be explicitly allowed.
+pub fn lane_authorized(lane: LaneRecord, author_key_id: str) -> bool {
+    for k in lane.allowed_keys {
+        if k == author_key_id {
+            return true
+        }
+    }
+    return false
+}
+
+/// Registered per-agent public identity and lane grants.
+@derive(Eq, Show, std.Json)
+pub struct AgentRecord {
+    pub version: u64,
+    pub agent_id: str,
+    pub key_id: str,
+    pub signing_key: str,
+    pub encryption_key: str,
+    pub label: str,
+    pub status: str,
+    pub lanes: Vec<str>,
+}
+
+pub fn validate_agent_record(agent: AgentRecord) -> Option<Error> {
+    if agent.version != 1u64 || !valid_id_token(agent.agent_id.clone()) {
+        return .Some(Error.InvalidRecord)
+    }
+    let id = IdentityPublic {
+        key_id: agent.key_id.clone(),
+        signing_key: agent.signing_key.clone(),
+        encryption_key: agent.encryption_key.clone(),
+    }
+    if validate_public_identity(id) is .Some(_e) {
+        return .Some(Error.InvalidRecord)
+    }
+    if !valid_label(agent.label.clone()) {
+        return .Some(Error.InvalidRecord)
+    }
+    if agent.status != "active" && agent.status != "revoked" {
+        return .Some(Error.InvalidRecord)
+    }
+    let i = 0u64
+    while i < agent.lanes.len() {
+        let l = agent.lanes[i].clone()
+        if !valid_id_token(l.clone()) || (i > 0u64 && !(agent.lanes[i - 1u64].clone() < l.clone())) {
+            return .Some(Error.InvalidRecord)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn agent_lane_granted(agent: AgentRecord, lane_id: str) -> bool {
+    for l in agent.lanes {
+        if l == lane_id {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn agent_active_for_lane(agent: AgentRecord, lane_id: str, author_key_id: str) -> bool {
+    return agent.status == "active" && agent.key_id == author_key_id && agent_lane_granted(agent, lane_id)
+}
+
 @derive(Eq, Show, Ord)
 pub struct TrustAnchor {
     pub key_id: str,

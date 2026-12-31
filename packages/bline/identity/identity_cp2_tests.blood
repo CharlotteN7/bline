@@ -87,6 +87,7 @@ priv fn make_payload(rec: IdentityRecord) -> bline.snapshot.CheckpointPayload {
         },
         created_at_ms: 1700000000000u64,
         kind: bline.snapshot.CheckpointKind.Initial,
+        lane: "main".clone(),
         manifest: manifest,
         message: "init",
         parents: Vec.new<str>(),

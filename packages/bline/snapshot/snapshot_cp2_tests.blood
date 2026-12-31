@@ -72,6 +72,7 @@ priv fn payload(actor: str, message: str, kind: CheckpointKind, parents: Vec<str
         author: author_a()?,
         created_at_ms: 1790000000000u64,
         kind: kind,
+        lane: "main".clone(),
         manifest: manifest_id(m2())?,
         message: message.clone(),
         parents: parents.clone(),
