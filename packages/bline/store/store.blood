@@ -175,6 +175,20 @@ pub fn Store.claim_path(store: Store, claim_id: str) -> str {
     return std.path.join(Store.claims_dir(store), name)
 }
 
+pub fn Store.events_dir(store: Store) -> str {
+    return std.path.join(Store.bline_dir(store), "events")
+}
+
+pub fn Store.events_lane_dir(store: Store, lane_id: str) -> str {
+    return std.path.join(Store.events_dir(store), lane_id)
+}
+
+pub fn Store.event_path(store: Store, lane_id: str, seq: u64) -> str {
+    let name = event_seq_name(seq)
+    name.push(".json".clone())
+    return std.path.join(Store.events_lane_dir(store, lane_id), name)
+}
+
 pub fn Store.lane_merge_path(store: Store, lane_id: str) -> str {
     let dir = std.path.join(Store.bline_dir(store), "merge")
     let name = lane_id.clone()
@@ -445,6 +459,7 @@ pub fn init_store(workspace: str) -> Store needs { std.sys.Fs, std.sys.Random } 
     ensure_dir(std.path.join(root, "lanes"))?
     ensure_dir(std.path.join(root, "agents"))?
     ensure_dir(std.path.join(root, "claims"))?
+    ensure_dir(std.path.join(root, "events"))?
     ensure_dir(std.path.join(root, "locks"))?
     // Generate Ed25519 + X25519 key material from host CSPRNG.
     let random_inner = try {
@@ -1600,6 +1615,140 @@ pub fn Store.list_claims(store: Store) -> Vec<Claim> needs { std.sys.Fs } fails 
             let loaded = Store.load_claim(store.clone(), claim_id)?
             if loaded is .Some(rec) {
                 out.push(rec)
+            }
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Per-lane append-only event log
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct EventRecord {
+    pub version: u64,
+    pub seq: u64,
+    pub lane: str,
+    pub kind: str,
+    pub actor: str,
+    pub subject: str,
+    pub at_ms: u64,
+}
+
+priv fn u64_decimal(value: u64) -> str {
+    if value == 0u64 {
+        return "0".clone()
+    }
+    let digits = "0123456789"
+    let tmp = Vec.new<str>()
+    let v = value
+    while v > 0u64 {
+        let d = v % 10u64
+        tmp.push(digits[d..d + 1u64].clone())
+        v = v / 10u64
+    }
+    let out = "".clone()
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(tmp[i].clone())
+    }
+    return out
+}
+
+priv fn event_seq_name(seq: u64) -> str {
+    let raw = u64_decimal(seq)
+    let out = "".clone()
+    let width = 20u64
+    if raw.len() < width {
+        let pad = width - raw.len()
+        let i = 0u64
+        while i < pad {
+            out.push("0".clone())
+            i += 1u64
+        }
+    }
+    out.push(raw)
+    return out
+}
+
+priv fn parse_u64_decimal(text: str) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let v = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        if v > 1844674407370955161u64 {
+            return .None
+        }
+        let d = b - 48u8
+        v = v * 10u64 + d.to_u64()
+        i += 1u64
+    }
+    return .Some(v)
+}
+
+pub fn validate_event(rec: EventRecord) -> Option<Error> {
+    if rec.version != 1u64 || rec.seq == 0u64 {
+        return .Some(Error.InvalidRecord)
+    }
+    if !bline.identity.valid_id_token(rec.lane.clone()) {
+        return .Some(Error.InvalidRecord)
+    }
+    if rec.kind.len() == 0u64 || rec.kind.len() > 64u64 || rec.actor.len() == 0u64 || rec.actor.len() > 128u64 || rec.subject.len() == 0u64 || rec.subject.len() > 128u64 {
+        return .Some(Error.InvalidRecord)
+    }
+    return .None
+}
+
+pub fn Store.load_event(store: Store, lane_id: str, seq: u64) -> Option<EventRecord> needs { std.sys.Fs } fails { Error } {
+    let path = Store.event_path(store.clone(), lane_id.clone(), seq)
+    if exists_check(path.clone())? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let rec: EventRecord = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if validate_event(rec.clone()) is .Some(err) {
+        fail err
+    }
+    if rec.seq != seq || rec.lane != lane_id || std.json.encode(rec.clone()) != text {
+        fail Error.CorruptStore
+    }
+    return .Some(rec)
+}
+
+pub fn Store.save_event(store: Store, rec: EventRecord) needs { std.sys.Fs } fails { Error } {
+    if validate_event(rec.clone()) is .Some(err) {
+        fail err
+    }
+    ensure_dir(Store.events_lane_dir(store.clone(), rec.lane.clone()))?
+    atomic_write_string(Store.event_path(store.clone(), rec.lane.clone(), rec.seq), std.json.encode(rec))?
+}
+
+pub fn Store.list_events(store: Store, lane_id: str) -> Vec<EventRecord> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<EventRecord>()
+    let dir = Store.events_lane_dir(store.clone(), lane_id.clone())
+    if exists_check(dir.clone())? == false {
+        return out
+    }
+    for name in list_names(dir)? {
+        if name.len() == 25u64 && name.ends_with(".json") {
+            let seq_opt = parse_u64_decimal(name[0u64..20u64].clone())
+            if seq_opt is .Some(seq) {
+                let loaded = Store.load_event(store.clone(), lane_id.clone(), seq)?
+                if loaded is .Some(rec) {
+                    out.push(rec)
+                }
             }
         }
     }

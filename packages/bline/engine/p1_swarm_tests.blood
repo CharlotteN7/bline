@@ -298,3 +298,50 @@ test "s6 gc: pins lane heads and peer tips, prunes orphans and expired claims, i
         assert again.kept_objects == applied.kept_objects
     }
 }
+
+@tag("native")
+test "s6 events: append-only per-lane event queue and events_since cursor" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-s6-events-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "one\n".clone())?
+        let cp = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let ev0 = events_since(store.clone(), "main".clone(), 0u64)?
+        assert ev0.len() == 1u64
+        assert ev0[0u64].kind == "checkpoint"
+        assert ev0[0u64].subject == cp.id
+        assert events_since(store.clone(), "main".clone(), 1u64)?.len() == 0u64
+
+        let key = s_load_identity(store.clone())?.public.key_id.clone()
+        let c = claim_acquire(store.clone(), "main".clone(), key, "src/a".clone(), 60000u64)?
+        let c2 = claim_renew(store.clone(), c.claim_id.clone(), 60000u64)?
+        let c3 = claim_release(store.clone(), c2.claim_id.clone())?
+        assert c3.status == "expired"
+        let all = events_since(store.clone(), "main".clone(), 0u64)?
+        assert all.len() == 4u64
+        assert all[0u64].seq == 1u64 && all[3u64].seq == 4u64
+        assert all[1u64].kind == "claim"
+        assert all[2u64].kind == "claim_renew"
+        assert all[3u64].kind == "claim_release"
+        assert events_since(store.clone(), "main".clone(), 2u64)?.len() == 2u64
+        assert bline.store.Store.list_events(store.clone(), "main".clone())?.len() == 4u64
+
+        let _lane = lane_create(store.clone(), "lane_ev".clone(), .None, .None)?
+        let lc = checkpoint_lane(store.clone(), "agent:test".clone(), "lane cp".clone(), "lane_ev".clone())?
+        let lev = events_since(store.clone(), "lane_ev".clone(), 0u64)?
+        assert lev.len() == 1u64
+        assert lev[0u64].kind == "checkpoint"
+        assert lev[0u64].subject == lc.id
+
+        let missing = try {
+            let _x = events_since(store.clone(), "missing_lane".clone(), 0u64)?
+            true
+        }
+        match missing {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "LaneNotFound",
+        }
+    }
+}

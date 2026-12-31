@@ -631,6 +631,28 @@ pub fn cmd_claim(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Cl
     return usage_fail()
 }
 
+pub fn cmd_events(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 || args[1u64] != "list" {
+        return usage_fail()
+    }
+    let lane_opt = flag_value(args.clone(), "--lane".clone())
+    let lane = match lane_opt { .Some(l) => l, .None => "main".clone() }
+    let since_opt = flag_value(args.clone(), "--since".clone())
+    let since = match since_opt {
+        .Some(s) => match parse_u64_dec(s) { .Some(v) => v, .None => return usage_fail() },
+        .None => 0u64,
+    }
+    let store = bline.store.Store { workspace: root.clone() }
+    let res = try {
+        let r = bline.engine.events_since(store, lane, since)?
+        r.clone()
+    }
+    match res {
+        .Ok(r) => { print_json(r); return 0 }
+        .Err(_e) => return fail_msg("bline: events list failed"),
+    }
+}
+
 pub fn cmd_gc(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let apply = flag_present(args, "--apply".clone())
     let dry_run = !apply
@@ -749,6 +771,9 @@ pub fn main() -> u8 needs {
     }
     if cmd == "claim" {
         return cmd_claim(root, args)
+    }
+    if cmd == "events" {
+        return cmd_events(root, args)
     }
     if cmd == "gc" {
         return cmd_gc(root, args)

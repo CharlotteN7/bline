@@ -1278,7 +1278,8 @@ pub fn commit_checkpoint_record_lane(
         .Ok(v) => v,
         .Err(e) => fail map_identity_error(e),
     }
-    s_set_head_lane(store, lane_id, cid)?
+    s_set_head_lane(store.clone(), lane_id.clone(), cid.clone())?
+    let _ev = s_append_event(store, lane_id, "checkpoint".clone(), actor.clone(), cid, created_at_ms)?
     return sc
 }
 
@@ -1638,7 +1639,8 @@ pub fn claim_acquire(
         renew_at_ms: now + ttl_ms,
         status: "held".clone(),
     }
-    s_save_claim(store, claim.clone())?
+    s_save_claim(store.clone(), claim.clone())?
+    let _ev = s_append_event(store, lane_id, "claim".clone(), "agent:claim_acquire".clone(), claim.claim_id.clone(), now)?
     return claim
 }
 
@@ -1666,10 +1668,11 @@ pub fn claim_renew(store: bline.store.Store, claim_id: str, ttl_ms: u64) -> blin
         status: "held".clone(),
     }
     s_save_claim(store.clone(), next.clone())?
+    let _ev = s_append_event(store.clone(), next.owner_lane.clone(), "claim_renew".clone(), "agent:claim_renew".clone(), next.claim_id.clone(), now)?
     return next
 }
 
-pub fn claim_release(store: bline.store.Store, claim_id: str) -> bline.store.Claim needs { std.sys.Fs } fails { Error } {
+pub fn claim_release(store: bline.store.Store, claim_id: str) -> bline.store.Claim needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
     let claim_opt = s_load_claim(store.clone(), claim_id.clone())?
@@ -1686,6 +1689,8 @@ pub fn claim_release(store: bline.store.Store, claim_id: str) -> bline.store.Cla
         status: "expired".clone(),
     }
     s_save_claim(store.clone(), next.clone())?
+    let now = clock_now_ms()
+    let _ev = s_append_event(store.clone(), next.owner_lane.clone(), "claim_release".clone(), "agent:claim_release".clone(), next.claim_id.clone(), now)?
     return next
 }
 
@@ -2030,6 +2035,69 @@ pub fn gc(store: bline.store.Store, dry_run: bool) -> GcReport needs { std.sys.F
         removed_objects: objects_removed,
         removed_claims: claims_removed,
     }
+}
+
+pub fn s_append_event(
+    store: bline.store.Store,
+    lane_id: str,
+    kind: str,
+    actor: str,
+    subject: str,
+    at_ms: u64,
+) -> bline.store.EventRecord needs { std.sys.Fs } fails { Error } {
+    let existing_res = try {
+        let v = bline.store.Store.list_events(store.clone(), lane_id.clone())?
+        v.clone()
+    }
+    let existing = match existing_res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+    let next_seq = existing.len() + 1u64
+    let rec = bline.store.EventRecord {
+        version: 1u64,
+        seq: next_seq,
+        lane: lane_id.clone(),
+        kind: kind.clone(),
+        actor: actor.clone(),
+        subject: subject.clone(),
+        at_ms: at_ms,
+    }
+    let save_res = try {
+        let _ = bline.store.Store.save_event(store, rec.clone())?
+        true
+    }
+    match save_res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+    return rec
+}
+
+pub fn events_since(store: bline.store.Store, lane_id: str, after_seq: u64) -> Vec<bline.store.EventRecord> needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id != "main" {
+        if s_load_lane(store.clone(), lane_id.clone())? is .None {
+            fail Error.LaneNotFound
+        }
+    }
+    let res = try {
+        let all = bline.store.Store.list_events(store.clone(), lane_id.clone())?
+        all.clone()
+    }
+    let all = match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+    let out = Vec.new<bline.store.EventRecord>()
+    for e in all {
+        if e.seq > after_seq {
+            out.push(e.clone())
+        }
+    }
+    return out
 }
 
 pub fn core_ready() -> bool {
