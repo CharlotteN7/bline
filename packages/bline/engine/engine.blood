@@ -767,6 +767,19 @@ pub fn s_save_lane(store: bline.store.Store, lane: bline.identity.LaneRecord) ne
     }
 }
 
+pub fn s_require_lane(store: bline.store.Store, lane_id: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) {
+        fail Error.InvalidArguments
+    }
+    if lane_id != "main" {
+        let lane_opt = s_load_lane(store.clone(), lane_id.clone())?
+        if lane_opt is .None {
+            fail Error.LaneNotFound
+        }
+    }
+    return lane_id.clone()
+}
+
 pub fn s_list_lanes(store: bline.store.Store) -> Vec<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
     let res = try {
         bline.store.Store.list_lanes(store)?

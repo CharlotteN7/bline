@@ -198,23 +198,33 @@ priv fn file_mode_for(executable: bool) -> u32 {
     return 420u32
 }
 
-priv fn ensure_restore_point_locked(
+priv fn ensure_restore_point_locked_lane(
     store: bline.store.Store,
     actor: str,
     message: str,
+    lane_id: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let head = s_load_head(store.clone())?
+    let lane = s_require_lane(store.clone(), lane_id)?
+    let head = s_load_head_lane(store.clone(), lane.clone())?
     if head is .Some(hid) {
         let head_manifest = read_checkpoint_manifest(store.clone(), hid.clone())?
         let live = scan_workspace(store.clone(), true)?
         if manifest_equal(live.manifest.clone(), head_manifest) {
             return hid
         }
-        let info = create_checkpoint_locked(store, actor, message, bline.snapshot.CheckpointKind.AutoWrite)?
+        let info = create_checkpoint_locked_lane(store, actor, message, bline.snapshot.CheckpointKind.AutoWrite, lane)?
         return info.id
     }
-    let info = create_checkpoint_locked(store, actor, message, bline.snapshot.CheckpointKind.Initial)?
+    let info = create_checkpoint_locked_lane(store, actor, message, bline.snapshot.CheckpointKind.Initial, lane)?
     return info.id
+}
+
+priv fn ensure_restore_point_locked(
+    store: bline.store.Store,
+    actor: str,
+    message: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return ensure_restore_point_locked_lane(store, actor, message, "main".clone())?
 }
 
 priv fn split_lines_keep(text: str) -> Vec<str> {
@@ -344,16 +354,21 @@ pub fn safe_read_file(store: bline.store.Store, path: str) -> SafeReadResult nee
     }
 }
 
-pub fn safe_write_file(
+pub fn safe_write_file_lane(
     store: bline.store.Store,
     path: str,
     masked_content: str,
+    lane_id: str,
 ) -> SafeWriteResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     validate_rel(path.clone())?
     preflight_path(store.clone(), path.clone())?
+    let lane = s_require_lane(store.clone(), lane_id)?
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
-    let _claims_ok = claim_preflight_for_path(store.clone(), path.clone())?
+    let lane_lock = s_acquire_ref_lock(store.clone(), lane.clone())?
+    defer bline.store.Store.release_lock(lane_lock)
+    let identity = s_load_identity(store.clone())?
+    let _claims_ok = claim_preflight(store.clone(), lane.clone(), path.clone(), identity.public.key_id.clone())?
     let vault = s_load_vault(store.clone())?
     let restored_res = try {
         let r = bline.mask.restore_text(masked_content.clone(), vault.clone())?
@@ -364,7 +379,7 @@ pub fn safe_write_file(
         .Err(e) => fail ws_map_mask_error(e),
     }
     let tokens_restored = count_restored_tokens(masked_content.clone(), vault.clone())
-    let restore_id = ensure_restore_point_locked(store.clone(), "agent:safe_write_file".clone(), "pre-write safety".clone())?
+    let restore_id = ensure_restore_point_locked_lane(store.clone(), "agent:safe_write_file".clone(), "pre-write safety".clone(), lane.clone())?
     let abs = ws_path(store.clone(), path.clone())
     ensure_parent_dirs(store.clone(), path.clone())?
     let mut_exec = false
@@ -393,12 +408,22 @@ pub fn safe_write_file(
     }
 }
 
-pub fn safe_delete_file(
+pub fn safe_write_file(
     store: bline.store.Store,
     path: str,
+    masked_content: str,
+) -> SafeWriteResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return safe_write_file_lane(store, path, masked_content, "main".clone())?
+}
+
+pub fn safe_delete_file_lane(
+    store: bline.store.Store,
+    path: str,
+    lane_id: str,
 ) -> SafeDeleteResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     validate_rel(path.clone())?
     preflight_path(store.clone(), path.clone())?
+    let lane = s_require_lane(store.clone(), lane_id)?
     let abs = ws_path(store.clone(), path.clone())
     let st_opt = fs_lstat_opt(abs.clone())
     let .Some(st) = st_opt else { fail Error.NotFound }
@@ -407,8 +432,11 @@ pub fn safe_delete_file(
     }
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
-    let _claims_ok = claim_preflight_for_path(store.clone(), path.clone())?
-    let restore_id = ensure_restore_point_locked(store.clone(), "agent:safe_delete_file".clone(), "pre-delete safety".clone())?
+    let lane_lock = s_acquire_ref_lock(store.clone(), lane.clone())?
+    defer bline.store.Store.release_lock(lane_lock)
+    let identity = s_load_identity(store.clone())?
+    let _claims_ok = claim_preflight(store.clone(), lane.clone(), path.clone(), identity.public.key_id.clone())?
+    let restore_id = ensure_restore_point_locked_lane(store.clone(), "agent:safe_delete_file".clone(), "pre-delete safety".clone(), lane.clone())?
     fs_remove_file(abs)?
     cleanup_empty_dirs(store.clone(), path.clone())?
     return SafeDeleteResult {
@@ -419,13 +447,21 @@ pub fn safe_delete_file(
     }
 }
 
+pub fn safe_delete_file(
+    store: bline.store.Store,
+    path: str,
+) -> SafeDeleteResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return safe_delete_file_lane(store, path, "main".clone())?
+}
+
 // ---------------------------------------------------------------------------
 // Masked bounded diff (head or given checkpoint vs live workspace)
 // ---------------------------------------------------------------------------
 
-pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) -> DiffResult needs { std.sys.Fs } fails { Error } {
+pub fn diff_workspace_lane(store: bline.store.Store, base_checkpoint: Option<str>, lane_id: str) -> DiffResult needs { std.sys.Fs } fails { Error } {
     let config = s_load_config(store.clone())?
-    let head = s_load_head(store.clone())?
+    let lane = s_require_lane(store.clone(), lane_id)?
+    let head = s_load_head_lane(store.clone(), lane.clone())?
     let mut_base_label: Option<str> = .None
     let mut_base_manifest = bline.snapshot.Manifest.empty()
     if base_checkpoint is .Some(bid) {
@@ -567,6 +603,10 @@ pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) ->
     }
 }
 
+pub fn diff_workspace(store: bline.store.Store, base_checkpoint: Option<str>) -> DiffResult needs { std.sys.Fs } fails { Error } {
+    return diff_workspace_lane(store, base_checkpoint, "main".clone())?
+}
+
 // ---------------------------------------------------------------------------
 // Rewind
 // ---------------------------------------------------------------------------
@@ -602,12 +642,14 @@ priv fn preflight_rewind(store: bline.store.Store, plan: bline.snapshot.DiffPlan
     }
 }
 
-pub fn rewind(
+pub fn rewind_lane(
     store: bline.store.Store,
     target_id: str,
     dry_run: bool,
     confirm: bool,
+    lane_id: str,
 ) -> RewindResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
     if merge_pending(store.clone())? {
         fail Error.MergeInProgress
     }
@@ -634,7 +676,7 @@ pub fn rewind(
             mut_deletes.push(e.path.clone())
         }
         preflight_rewind(store.clone(), plan.clone())?
-        let head_before = s_load_head(store.clone())?
+        let head_before = s_load_head_lane(store.clone(), lane.clone())?
         return RewindResult {
             target: target_id.clone(),
             dry_run: true,
@@ -655,6 +697,8 @@ pub fn rewind(
     }
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
+    let lane_lock = s_acquire_ref_lock(store.clone(), lane.clone())?
+    defer bline.store.Store.release_lock(lane_lock)
     if merge_pending(store.clone())? {
         fail Error.MergeInProgress
     }
@@ -675,13 +719,14 @@ pub fn rewind(
         mut_deletes.push(e.path.clone())
     }
     preflight_rewind(store.clone(), plan.clone())?
-    let pre_info = create_checkpoint_with_scan_locked(
+    let pre_info = create_checkpoint_with_scan_locked_lane(
         store.clone(),
         "agent:rewind".clone(),
         "pre-rewind safety".clone(),
         bline.snapshot.CheckpointKind.PreRestore,
         live.clone(),
         false,
+        lane.clone(),
     )?
     for e in plan.added.clone() {
         let bytes = s_read_object(store.clone(), e.blob.clone())?
@@ -704,7 +749,7 @@ pub fn rewind(
     let now = clock_now_ms()
     let msg = "rewind to ".clone()
     msg.push(target_id.clone())
-    let sc = commit_checkpoint_record(
+    let sc = commit_checkpoint_record_lane(
         store.clone(),
         identity,
         "agent:rewind".clone(),
@@ -713,6 +758,7 @@ pub fn rewind(
         [pre_info.id.clone()],
         target_manifest,
         now,
+        lane.clone(),
     )?
     let rew_id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
     if rew_id_opt.len() == 0u64 {
@@ -736,4 +782,13 @@ pub fn rewind(
         skipped_hardlinks: live.skipped_hardlinks,
         skipped_oversize: live.skipped_oversize,
     }
+}
+
+pub fn rewind(
+    store: bline.store.Store,
+    target_id: str,
+    dry_run: bool,
+    confirm: bool,
+) -> RewindResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return rewind_lane(store, target_id, dry_run, confirm, "main".clone())?
 }

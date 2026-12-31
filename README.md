@@ -58,8 +58,11 @@ Operator commands are separate and intentional: `init`, `import-git`,
 `agents` (`add`/`revoke`/`list`), and `claim` (`acquire`/`renew`/`release`/`list`).
 `lane` creates a named per-lane head ref forked from a trusted checkpoint;
 `agents` registers per-agent public keys and lane grants; `claim` manages
-TTL path leases. These P1 swarm primitives are currently operator/engine
-primitives; the closed agent tool set remains the 16 tools listed above.
+TTL path leases. The closed agent tool set remains the 16 tools listed above;
+head-scoped tools accept an optional `lane` field defaulting to `main` (responses
+echo the resolved lane), while `safe_read_file`, `mask_text`, and `scan_path`
+do not accept `lane`. `sync_*` and `merge_*` currently support the `main` lane
+only.
 `import-git` is the only operator
 command that creates a baseline checkpoint: it adopts the live working tree
 of an existing Git project once, never imports Git history, leaves `.git/`
@@ -119,9 +122,11 @@ published for it. Release archives include `README.md`, both licenses, and
   filesystem permissions and the tool sandbox. Checkpoints and synced bundles
   contain tracked file content (encrypted only for transport bundles).
 - Per-lane checkpoints and claims are available through the engine/operator
-  CLI (`lane`, `agents`, `claim`), but agent MCP/CLI tools do not yet accept a
-  `lane` field; claims are enforced on main-lane safe writes/deletes, and the
-  separate-UID sandbox/encrypted-at-rest boundary is not implemented yet.
+  CLI (`lane`, `agents`, `claim`) and through the closed agent tools' optional
+  `lane` field (default `main`). Claims are enforced on lane-scoped safe
+  writes/deletes; per-lane merge state is not implemented yet (`sync_*` and
+  `merge_*` accept only `main`), and the separate-UID sandbox/encrypted-at-rest
+  boundary is not implemented yet.
 - Syncing grants trusted recipients access to all tracked workspace content;
   the vault, keys, trust anchors, and config are never synced.
 - The MVP remote is a file-backed shared-directory hub, not a network

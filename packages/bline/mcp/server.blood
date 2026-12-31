@@ -5,19 +5,23 @@ namespace bline.mcp;
 // ---------------------------------------------------------------------------
 
 pub fn playbook() -> str {
-    return "bline is a secret-aware workspace control plane for agents. Workflow: call safe_read_file before editing; it returns [TAG_n] tokens instead of raw secrets. Write only with safe_write_file (restores tokens locally and creates a restore point when needed) and delete with safe_delete_file. Call checkpoint at meaningful boundaries and before risky work. Inspect with status, diff, and log. Run rewind and sync_merge with their default dry_run:true first, then repeat with dry_run:false and confirm:true only after reviewing the plan. Never expect raw secrets; no tool returns them. Resolve merge conflicts with merge_take, merge_commit, or merge_abort. All tools use the fixed workspace root passed at startup."
+    return "bline is a secret-aware workspace control plane for agents. Workflow: call safe_read_file before editing; it returns [TAG_n] tokens instead of raw secrets. Write only with safe_write_file (restores tokens locally and creates a restore point when needed) and delete with safe_delete_file. Call checkpoint at meaningful boundaries and before risky work. Inspect with status, diff, and log. Head-scoped tools (checkpoint, status, diff, log, rewind, safe_write_file, safe_delete_file, sync_*, merge_*) accept an optional lane field defaulting to main; safe_read_file, mask_text, and scan_path do not accept lane. Run rewind and sync_merge with their default dry_run:true first, then repeat with dry_run:false and confirm:true only after reviewing the plan. Never expect raw secrets; no tool returns them. Resolve merge conflicts with merge_take, merge_commit, or merge_abort. All tools use the fixed workspace root passed at startup."
 }
 
-priv fn schema_empty() -> str {
-    return "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+priv fn schema_lane_only() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_path() -> str {
     return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path outside .bline and .git\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
 }
 
+priv fn schema_path_lane() -> str {
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path outside .bline and .git\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
+}
+
 priv fn schema_write_file() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path\"},\"content\":{\"type\":\"string\",\"description\":\"Masked UTF-8 file content; [TAG_n] tokens are restored locally\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path\"},\"content\":{\"type\":\"string\",\"description\":\"Masked UTF-8 file content; [TAG_n] tokens are restored locally\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}"
 }
 
 priv fn schema_mask_text() -> str {
@@ -29,39 +33,39 @@ priv fn schema_scan_path() -> str {
 }
 
 priv fn schema_checkpoint() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional bounded checkpoint message\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional bounded checkpoint message\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_diff() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"checkpoint\":{\"type\":\"string\",\"description\":\"Optional local or trusted checkpoint id; defaults to head\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"checkpoint\":{\"type\":\"string\",\"description\":\"Optional local or trusted checkpoint id; defaults to head\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_log() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum entries to return; defaults to 20\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum entries to return; defaults to 20\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_rewind() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true; false requires confirm:true\"},\"confirm\":{\"type\":\"boolean\",\"description\":\"Explicit confirmation for execution\"}},\"required\":[\"checkpoint\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true; false requires confirm:true\"},\"confirm\":{\"type\":\"boolean\",\"description\":\"Explicit confirmation for execution\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"required\":[\"checkpoint\"],\"additionalProperties\":false}"
 }
 
 priv fn schema_sync_push() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\",\"description\":\"Operator-configured remote name\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\",\"description\":\"Operator-configured remote name\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
 }
 
 priv fn schema_sync_pull() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to false; true verifies without mutating store or workspace\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to false; true verifies without mutating store or workspace\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
 }
 
 priv fn schema_sync_merge() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"peer\":{\"type\":\"string\",\"description\":\"Trusted peer key id or label\"},\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id; provide exactly one of peer or checkpoint\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true\"},\"message\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"peer\":{\"type\":\"string\",\"description\":\"Trusted peer key id or label\"},\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id; provide exactly one of peer or checkpoint\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true\"},\"message\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_merge_commit() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional merge commit message\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional merge commit message\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_merge_take() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"ours\",\"theirs\"]}},\"required\":[\"path\",\"side\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"ours\",\"theirs\"]},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"required\":[\"path\",\"side\"],\"additionalProperties\":false}"
 }
 
 priv fn make_tool(
@@ -92,13 +96,13 @@ pub fn build_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     )?)
     tools.push(make_tool(
         "safe_write_file",
-        "Restore [TAG_n] tokens locally and atomically write a workspace file. Creates a signed safety checkpoint first when the workspace differs from head. Unknown tokens fail before any write. Returns metadata only, never content.",
+        "Restore [TAG_n] tokens locally and atomically write a workspace file. Creates a signed safety checkpoint first when the workspace differs from lane head. Optional lane defaults to main. Unknown tokens fail before any write. Returns metadata only, never content.",
         schema_write_file(), false, true, false,
     )?)
     tools.push(make_tool(
         "safe_delete_file",
-        "Delete a regular workspace file after creating a signed safety checkpoint when the workspace differs from head. Returns metadata only. Never deletes .bline or .git paths.",
-        schema_path(), false, true, false,
+        "Delete a regular workspace file after creating a signed safety checkpoint when the workspace differs from head. Returns metadata only. Never deletes .bline or .git paths. Optional lane defaults to main.",
+        schema_path_lane(), false, true, false,
     )?)
     tools.push(make_tool(
         "mask_text",
@@ -112,27 +116,27 @@ pub fn build_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     )?)
     tools.push(make_tool(
         "checkpoint",
-        "Create a signed whole-workspace checkpoint from the live working tree, including out-of-band shell edits. Fails MergeInProgress while a merge is pending. Returns id, head, counts, and skip metadata.",
+        "Create a signed whole-workspace checkpoint from the live working tree, including out-of-band shell edits. Fails MergeInProgress while a merge is pending. Optional lane defaults to main. Returns id, head, lane, counts, and skip metadata.",
         schema_checkpoint(), false, false, false,
     )?)
     tools.push(make_tool(
         "status",
-        "Compare the live workspace to head. Read-only: reports clean/dirty state, added/modified/deleted path previews, tracked file count, skip counts, merge_pending, and local key id. May refresh disposable scan cache.",
-        schema_empty(), true, false, true,
+        "Compare the live workspace to lane head. Read-only: reports lane, clean/dirty state, added/modified/deleted path previews, tracked file count, skip counts, merge_pending, and local key id. Optional lane defaults to main. May refresh disposable scan cache.",
+        schema_lane_only(), true, false, true,
     )?)
     tools.push(make_tool(
         "diff",
-        "Return a masked, bounded entry-level diff between head (or a local/trusted checkpoint) and the live workspace. Persists any new vault token mappings. Binary files report metadata without content; truncated and total_entries bound output.",
+        "Return a masked, bounded entry-level diff between lane head (or a local/trusted checkpoint) and the live workspace. Optional lane defaults to main. Persists any new vault token mappings. Binary files report metadata without content; truncated and total_entries bound output.",
         schema_diff(), false, false, true,
     )?)
     tools.push(make_tool(
         "log",
-        "Read-only newest-first first-parent checkpoint log with signature and trust classification (local/trusted/revoked/untrusted/invalid), bounded by limit (default 20).",
+        "Read-only newest-first first-parent checkpoint log for a lane (default main) with signature and trust classification (local/trusted/revoked/untrusted/invalid), bounded by limit (default 20).",
         schema_log(), true, false, true,
     )?)
     tools.push(make_tool(
         "rewind",
-        "Plan or restore the live workspace to a local or trusted, validly signed checkpoint. dry_run defaults to true; execution requires dry_run:false and confirm:true. Appends pre_restore and rewind checkpoints, restores tombstones, and leaves .bline/.git/ignored files untouched.",
+        "Plan or restore the live workspace to a local or trusted, validly signed checkpoint on a lane (default main). dry_run defaults to true; execution requires dry_run:false and confirm:true. Appends pre_restore and rewind checkpoints, restores tombstones, and leaves .bline/.git/ignored files untouched.",
         schema_rewind(), false, true, false,
     )?)
     tools.push(make_tool(
@@ -157,8 +161,8 @@ pub fn build_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     )?)
     tools.push(make_tool(
         "merge_abort",
-        "Abort a pending merge: clear merge state and restore the pre-merge state via append-only pre_restore and rewind checkpoints. Fails NoPendingMerge when no merge is pending.",
-        schema_empty(), false, true, false,
+        "Abort a pending merge: clear merge state and restore the pre-merge state via append-only pre_restore and rewind checkpoints. Fails NoPendingMerge when no merge is pending. Optional lane defaults to main; currently main only.",
+        schema_lane_only(), false, true, false,
     )?)
     tools.push(make_tool(
         "merge_take",

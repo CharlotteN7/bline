@@ -42,6 +42,7 @@ test "cp5 protocol: closed tool set, retryability, and playbook metadata" {
     assert pb.contains("safe_write_file")
     assert pb.contains("dry_run")
     assert pb.contains("merge_take")
+    assert pb.contains("lane")
     let tools = build_tools()?
     assert tools.len() == 16u64
     for t in tools {
@@ -134,5 +135,80 @@ test "cp5 verification: secret leak checks, scan redaction, log truncation, and 
         }
         assert !s1.contains("restore_text")
         assert !s2.contains("restore_text")
+    }
+}
+
+@tag("native")
+test "s4 dispatch: lane field, lane scoping, and lane errors" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-s4-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        let _ = bline.engine.safe_write_file(store.clone(), "a.txt".clone(), "one\n".clone())?
+
+        let st = dispatch(root.clone(), "status".clone(), "{}".clone())
+        assert !st.is_error
+        assert st.payload_json.contains("\"lane\":\"main\"")
+        let st2 = dispatch(root.clone(), "status".clone(), "{}".clone())
+        assert st.payload_json == st2.payload_json
+
+        let cp = dispatch(root.clone(), "checkpoint".clone(), "{\"message\":\"base\"}".clone())
+        assert !cp.is_error
+        assert cp.payload_json.contains("\"lane\":\"main\"")
+
+        let _lane = bline.engine.lane_create(store.clone(), "lane_s4".clone(), .None, .None)?
+        let lcp = dispatch(root.clone(), "checkpoint".clone(), "{\"lane\":\"lane_s4\",\"message\":\"lane base\"}".clone())
+        assert !lcp.is_error
+        assert lcp.payload_json.contains("\"lane\":\"lane_s4\"")
+        let target_opt = bline.engine.s_load_head_lane(store.clone(), "lane_s4".clone())?
+        let target_id = target_opt ?? ""
+
+        let sw = dispatch(root.clone(), "safe_write_file".clone(), "{\"path\":\"a.txt\",\"content\":\"two\\n\",\"lane\":\"lane_s4\"}".clone())
+        assert !sw.is_error
+        assert sw.payload_json.contains("\"lane\":\"lane_s4\"")
+        let sl = dispatch(root.clone(), "status".clone(), "{\"lane\":\"lane_s4\"}".clone())
+        assert !sl.is_error
+        assert sl.payload_json.contains("\"lane\":\"lane_s4\"")
+        let df = dispatch(root.clone(), "diff".clone(), "{\"lane\":\"lane_s4\"}".clone())
+        assert !df.is_error
+        assert df.payload_json.contains("\"lane\":\"lane_s4\"")
+        let lg = dispatch(root.clone(), "log".clone(), "{\"lane\":\"lane_s4\",\"limit\":3}".clone())
+        assert !lg.is_error
+        assert lg.payload_json.contains("\"lane\":\"lane_s4\"")
+
+        let rw_args = "{\"checkpoint\":\"".clone()
+        rw_args.push(target_id.clone())
+        rw_args.push("\",\"lane\":\"lane_s4\",\"dry_run\":false,\"confirm\":true}".clone())
+        let rw = dispatch(root.clone(), "rewind".clone(), rw_args)
+        assert !rw.is_error
+        assert rw.payload_json.contains("\"lane\":\"lane_s4\"")
+        assert rw.payload_json.contains("\"executed\":true")
+        let clean = dispatch(root.clone(), "status".clone(), "{\"lane\":\"lane_s4\"}".clone())
+        assert !clean.is_error
+        assert clean.payload_json.contains("\"clean\":true")
+
+        let del = dispatch(root.clone(), "safe_delete_file".clone(), "{\"path\":\"a.txt\",\"lane\":\"lane_s4\"}".clone())
+        assert !del.is_error
+        assert del.payload_json.contains("\"lane\":\"lane_s4\"")
+
+        let missing = dispatch(root.clone(), "status".clone(), "{\"lane\":\"no_such_lane\"}".clone())
+        assert missing.is_error
+        assert missing.payload_json.contains("\"code\":\"LaneNotFound\"")
+
+        let badfield = dispatch(root.clone(), "safe_read_file".clone(), "{\"path\":\"a.txt\",\"lane\":\"main\"}".clone())
+        assert badfield.is_error
+        assert badfield.payload_json.contains("\"code\":\"InvalidArguments\"")
+
+        let unknown = dispatch(root.clone(), "status".clone(), "{\"bogus\":true}".clone())
+        assert unknown.is_error
+        assert unknown.payload_json.contains("\"code\":\"InvalidArguments\"")
+
+        let push = dispatch(root.clone(), "sync_push".clone(), "{\"remote\":\"nowhere\",\"lane\":\"lane_s4\"}".clone())
+        assert push.is_error
+        assert push.payload_json.contains("\"code\":\"InvalidArguments\"")
+        let ab = dispatch(root.clone(), "merge_abort".clone(), "{\"lane\":\"lane_s4\"}".clone())
+        assert ab.is_error
+        assert ab.payload_json.contains("\"code\":\"InvalidArguments\"")
     }
 }
