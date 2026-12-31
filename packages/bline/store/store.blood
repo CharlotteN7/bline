@@ -625,6 +625,36 @@ pub fn Store.object_presence(store: Store) -> Map<str, bool> needs { std.sys.Fs 
     return out
 }
 
+pub fn Store.list_object_ids(store: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<str>()
+    let objects_dir = std.path.join(Store.bline_dir(store), "objects".clone())
+    let shard_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(objects_dir.clone())
+    let shards = match shard_res {
+        .Ok(v) => v,
+        .Err(_e) => return out,
+    }
+    for shard_entry in shards {
+        let shard = shard_entry.name.clone()
+        if shard.len() != 2u64 {
+            continue
+        }
+        let shard_dir = std.path.join(objects_dir.clone(), shard.clone())
+        let entry_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(shard_dir)
+        let entries = match entry_res {
+            .Ok(v) => v,
+            .Err(_e) => Vec.new<std.sys.DirEntry>(),
+        }
+        for entry in entries {
+            let id = shard.clone()
+            id.push(entry.name.clone())
+            if id.len() == 64u64 {
+                out.push(id)
+            }
+        }
+    }
+    return out
+}
+
 pub fn Store.read_object(store: Store, id: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     if !bline.snapshot.is_lower_hex(id, 64u64) {
         fail Error.CorruptStore

@@ -1870,6 +1870,168 @@ pub fn s_save_trust(store: bline.store.Store, trust: bline.identity.TrustStore) 
     }
 }
 
+@derive(Eq, Show, std.Json)
+pub struct GcReport {
+    pub dry_run: bool,
+    pub pinned_tips: u64,
+    pub reachable_checkpoints: u64,
+    pub removed_checkpoints: u64,
+    pub kept_objects: u64,
+    pub removed_objects: u64,
+    pub removed_claims: u64,
+}
+
+/// Operator-only garbage collection: retains everything reachable from every
+/// lane head and imported peer tip, prunes unreachable checkpoints/objects and
+/// expired claim tombstones. Dry-run computes the same report without mutation.
+priv fn gc_remove_path(path: str) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.remove_if_exists(path)?
+        true
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn gc(store: bline.store.Store, dry_run: bool) -> GcReport needs { std.sys.Fs } fails { Error } {
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let all_ids = s_list_checkpoint_ids(store.clone())?
+    let nodes = Vec.new<bline.snapshot.CheckpointRef>()
+    let cp_manifest = Map.new<str, str>()
+    for cid in all_ids.clone() {
+        let sc = s_read_checkpoint(store.clone(), cid.clone())?
+        nodes.push(bline.snapshot.CheckpointRef { id: cid.clone(), parents: sc.payload.parents.clone() })
+        cp_manifest.insert(cid.clone(), sc.payload.manifest.clone())
+    }
+    let pinned = Vec.new<str>()
+    let pinned_seen = Map.new<str, bool>()
+    let main_opt = s_load_head_lane(store.clone(), "main".clone())?
+    if main_opt is .Some(h) {
+        if pinned_seen.lookup(h.clone()) is .None {
+            pinned_seen.insert(h.clone(), true)
+            pinned.push(h.clone())
+        }
+    }
+    let lanes = s_list_lanes(store.clone())?
+    for l in lanes {
+        let head_opt = s_load_head_lane(store.clone(), l.lane_id.clone())?
+        if head_opt is .Some(h) {
+            if pinned_seen.lookup(h.clone()) is .None {
+                pinned_seen.insert(h.clone(), true)
+                pinned.push(h.clone())
+            }
+        }
+    }
+    let remotes_res = try {
+        let r = bline.store.Store.load_remotes(store.clone())?
+        r
+    }
+    let remotes = match remotes_res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+    for rem in remotes {
+        let state_res = try {
+            let st = bline.store.Store.load_remote_state(store.clone(), rem.name.clone())?
+            st
+        }
+        let state = match state_res {
+            .Ok(v) => v,
+            .Err(e) => fail map_store_error(e),
+        }
+        for pt in state.peer_tips.clone() {
+            for tip in pt.tips.clone() {
+                if pinned_seen.lookup(tip.clone()) is .None {
+                    pinned_seen.insert(tip.clone(), true)
+                    pinned.push(tip.clone())
+                }
+            }
+        }
+    }
+    let reachable = Map.new<str, bool>()
+    for tip in pinned.clone() {
+        let anc_opt = bline.snapshot.dag_ancestors(nodes.clone(), tip.clone())
+        match anc_opt {
+            .Some(anc) => {
+                for a in anc {
+                    reachable.insert(a.clone(), true)
+                }
+            },
+            .None => fail Error.CorruptStore,
+        }
+    }
+    let reachable_objects = Map.new<str, bool>()
+    for cid in all_ids.clone() {
+        if reachable.lookup(cid.clone()) is .Some(true) {
+            let man_opt = cp_manifest.lookup(cid.clone())
+            if man_opt is .Some(mid) {
+                reachable_objects.insert(mid.clone(), true)
+                let manifest = s_read_manifest(store.clone(), mid.clone())?
+                for e in manifest.entries.clone() {
+                    reachable_objects.insert(e.blob.clone(), true)
+                }
+            }
+        }
+    }
+    let cps_removed = 0u64
+    let cps_reachable = 0u64
+    for cid in all_ids.clone() {
+        if reachable.lookup(cid.clone()) is .Some(true) {
+            cps_reachable += 1u64
+        } else {
+            cps_removed += 1u64
+            if !dry_run {
+                gc_remove_path(bline.store.checkpoint_path(store.clone(), cid.clone()))?
+            }
+        }
+    }
+    let object_ids_res = try {
+        let ids = bline.store.Store.list_object_ids(store.clone())?
+        ids
+    }
+    let object_ids = match object_ids_res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+    let objects_kept = 0u64
+    let objects_removed = 0u64
+    for oid in object_ids {
+        if reachable_objects.lookup(oid.clone()) is .Some(true) {
+            objects_kept += 1u64
+        } else {
+            objects_removed += 1u64
+            if !dry_run {
+                gc_remove_path(bline.store.object_path(store.clone(), oid.clone()))?
+            }
+        }
+    }
+    let claims_removed = 0u64
+    let claims = s_list_claims(store.clone())?
+    for c in claims {
+        if c.status == "expired" {
+            claims_removed += 1u64
+            if !dry_run {
+                gc_remove_path(bline.store.Store.claim_path(store.clone(), c.claim_id.clone()))?
+            }
+        }
+    }
+    if !dry_run && objects_removed > 0u64 {
+        gc_remove_path(bline.store.Store.object_index_path(store.clone()))?
+    }
+    return GcReport {
+        dry_run: dry_run,
+        pinned_tips: pinned.len(),
+        reachable_checkpoints: cps_reachable,
+        removed_checkpoints: cps_removed,
+        kept_objects: objects_kept,
+        removed_objects: objects_removed,
+        removed_claims: claims_removed,
+    }
+}
+
 pub fn core_ready() -> bool {
     return true
 }

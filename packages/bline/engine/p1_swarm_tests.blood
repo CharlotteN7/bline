@@ -248,3 +248,53 @@ test "p1 swarm: claims preflight blocks merge apply and merge_take" {
         assert fs_lstat_opt(ws_path(store.clone(), "claimed.txt".clone())) is .None
     }
 }
+
+@tag("native")
+test "s6 gc: pins lane heads and peer tips, prunes orphans and expired claims, idempotent" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-p1-gc-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "alpha\n".clone())?
+        let c_main = checkpoint(store.clone(), "agent:test".clone(), "main base".clone())?
+        p1_write(root.clone(), "keep.txt".clone(), "keep me\n".clone())?
+        let _lk = lane_create(store.clone(), "lane_gc_keep".clone(), .Some(c_main.id.clone()), .None)?
+        let lk = checkpoint_lane(store.clone(), "agent:test".clone(), "keep lane".clone(), "lane_gc_keep".clone())?
+        p1_write(root.clone(), "orphan.txt".clone(), "orphan me\n".clone())?
+        let _lo = lane_create(store.clone(), "lane_gc_orphan".clone(), .Some(c_main.id.clone()), .None)?
+        let lo = checkpoint_lane(store.clone(), "agent:test".clone(), "orphan lane".clone(), "lane_gc_orphan".clone())?
+        let _removed = lane_remove(store.clone(), "lane_gc_orphan".clone(), false)?
+        let other_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone()
+        let cl = claim_acquire(store.clone(), "main".clone(), other_key.clone(), "claimed.txt".clone(), 60000u64)?
+        let _rel = claim_release(store.clone(), cl.claim_id.clone())?
+
+        let dry = gc(store.clone(), true)?
+        assert dry.dry_run
+        assert dry.removed_checkpoints == 1u64
+        assert dry.removed_objects >= 1u64
+        assert dry.removed_claims == 1u64
+        assert s_list_checkpoint_ids(store.clone())?.len() == 3u64
+        assert s_list_claims(store.clone())?.len() == 1u64
+
+        let applied = gc(store.clone(), false)?
+        assert !applied.dry_run
+        assert applied.removed_checkpoints == 1u64
+        assert applied.removed_objects >= 1u64
+        assert applied.removed_claims == 1u64
+        let ids_after = s_list_checkpoint_ids(store.clone())?
+        assert ids_after.len() == 2u64
+        assert s_list_claims(store.clone())?.len() == 0u64
+        let objs_after = bline.store.Store.list_object_ids(store.clone())?
+        assert objs_after.len() == applied.kept_objects
+        assert s_load_head_lane(store.clone(), "main".clone())? == .Some(c_main.id.clone())
+        assert s_load_head_lane(store.clone(), "lane_gc_keep".clone())? == .Some(lk.id.clone())
+        assert lo.id.len() == 64u64
+
+        let again = gc(store.clone(), false)?
+        assert again.removed_checkpoints == 0u64
+        assert again.removed_objects == 0u64
+        assert again.removed_claims == 0u64
+        assert again.kept_objects == applied.kept_objects
+    }
+}

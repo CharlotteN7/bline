@@ -631,6 +631,20 @@ pub fn cmd_claim(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Cl
     return usage_fail()
 }
 
+pub fn cmd_gc(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let apply = flag_present(args, "--apply".clone())
+    let dry_run = !apply
+    let store = bline.store.Store { workspace: root.clone() }
+    let res = try {
+        let r = bline.engine.gc(store, dry_run)?
+        r.clone()
+    }
+    match res {
+        .Ok(r) => { print_json(r); return 0 }
+        .Err(_e) => return fail_msg("bline: gc failed"),
+    }
+}
+
 pub fn cmd_agent(args: Vec<str>) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
@@ -735,6 +749,9 @@ pub fn main() -> u8 needs {
     }
     if cmd == "claim" {
         return cmd_claim(root, args)
+    }
+    if cmd == "gc" {
+        return cmd_gc(root, args)
     }
     if cmd == "remote" {
         if args.len() < 2u64 {
