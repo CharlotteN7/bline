@@ -262,6 +262,219 @@ priv fn io_fail() -> Error {
     return Error.IoFailure
 }
 
+priv fn bline_rel_path(path: str) -> Option<str> {
+    if path.starts_with(".bline/".clone()) {
+        return .Some(path[7u64..path.len()].clone())
+    }
+    let needle = "/.bline/"
+    let n = path.len()
+    let m = needle.len()
+    if n > m {
+        let i = 0u64
+        while i + m <= n {
+            if path[i..i + m].clone() == needle {
+                return .Some(path[i + m..n].clone())
+            }
+            i += 1u64
+        }
+    }
+    return .None
+}
+
+priv fn bline_root_path(path: str) -> Option<str> {
+    if path.starts_with(".bline/".clone()) {
+        return .Some("".clone())
+    }
+    let needle = "/.bline/"
+    let n = path.len()
+    let m = needle.len()
+    if n > m {
+        let i = 0u64
+        while i + m <= n {
+            if path[i..i + m].clone() == needle {
+                return .Some(path[0u64..i].clone())
+            }
+            i += 1u64
+        }
+    }
+    return .None
+}
+
+priv fn store_pointer_path(root: str) -> str {
+    if root.len() == 0u64 {
+        return "store.key".clone()
+    }
+    return std.path.join(root.clone(), "store.key".clone())
+}
+
+priv fn encryption_key_for_path(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { Error } {
+    let root_opt = bline_root_path(path.clone())
+    if root_opt is .None {
+        return .None
+    }
+    let root = root_opt ?? ""
+    let ptr = store_pointer_path(root)
+    let ex_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(ptr.clone())
+    let present = match ex_res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+    if !present {
+        return .None
+    }
+    let ptr_raw_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(ptr)
+    let ptr_raw = match ptr_raw_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let ptr_text_res: Result<str, std.Malformed> = try std.bytes.to_str(ptr_raw)
+    let key_path = match ptr_text_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let key_raw_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(key_path.clone())
+    let key_raw = match key_raw_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let key_text_res: Result<str, std.Malformed> = try std.bytes.to_str(key_raw)
+    let key_text = match key_text_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    let key_hex = if key_text.len() == 65u64 && key_text.byte(64u64) == 10u8 {
+        key_text[0u64..64u64].clone()
+    } else {
+        key_text.clone()
+    }
+    if key_hex.len() != 64u64 || !bline.snapshot.is_lower_hex(key_hex.clone(), 64u64) {
+        fail Error.CorruptStore
+    }
+    let decoded_opt = bline.snapshot.hex_decode(key_hex)
+    let .Some(decoded) = decoded_opt else { fail Error.CorruptStore }
+    if decoded.len() != 32u64 {
+        fail Error.CorruptStore
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        key[i] = decoded.view_of()[i]
+        i += 1u64
+    }
+    return .Some(key)
+}
+
+priv fn derive_store_nonce(rel: str, plaintext: [u8]) -> [u8; 12] {
+    let buf = Vec.new<u8>()
+    let rel_bytes: [u8] = rel.clone()
+    let i = 0u64
+    while i < rel_bytes.len() {
+        buf.push(rel_bytes[i])
+        i += 1u64
+    }
+    buf.push(0u8)
+    let j = 0u64
+    while j < plaintext.len() {
+        buf.push(plaintext[j])
+        j += 1u64
+    }
+    let digest = std.hash.blake3(buf)
+    let nonce: [u8; 12] = [0u8; 12]
+    let k = 0u64
+    while k < 12u64 {
+        nonce[k] = digest[k]
+        k += 1u64
+    }
+    return nonce
+}
+
+priv fn encrypt_store_bytes(path: str, bytes: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let key_opt = encryption_key_for_path(path.clone())?
+    if key_opt is .None {
+        let out = Vec.new<u8>()
+        let i = 0u64
+        while i < bytes.len() {
+            out.push(bytes[i])
+            i += 1u64
+        }
+        return out
+    }
+    let key = key_opt ?? [0u8; 32]
+    let rel_opt = bline_rel_path(path.clone())
+    if rel_opt is .None {
+        fail Error.CorruptStore
+    }
+    let rel = rel_opt ?? ""
+    let aad: [u8] = rel.clone()
+    let nonce = derive_store_nonce(rel, bytes)
+    let seal_res = try {
+        bline.identity.seal_aead(key, nonce, aad, bytes)?
+    }
+    let sealed = match seal_res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+    let out = Vec.new<u8>()
+    out.push(66u8)
+    out.push(76u8)
+    out.push(73u8)
+    out.push(78u8)
+    out.push(69u8)
+    out.push(49u8)
+    let ni = 0u64
+    while ni < 12u64 {
+        out.push(nonce[ni])
+        ni += 1u64
+    }
+    let si = 0u64
+    while si < sealed.len() {
+        out.push(sealed[si])
+        si += 1u64
+    }
+    return out
+}
+
+priv fn decrypt_store_bytes(path: str, raw: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let key_opt = encryption_key_for_path(path.clone())?
+    if key_opt is .None {
+        return raw.clone()
+    }
+    let key = key_opt ?? [0u8; 32]
+    let rel_opt = bline_rel_path(path.clone())
+    if rel_opt is .None {
+        fail Error.CorruptStore
+    }
+    let rel = rel_opt ?? ""
+    if raw.len() < 34u64 {
+        fail Error.CorruptStore
+    }
+    let view = raw.view_of()
+    if view[0u64] != 66u8 || view[1u64] != 76u8 || view[2u64] != 73u8 || view[3u64] != 78u8 || view[4u64] != 69u8 || view[5u64] != 49u8 {
+        fail Error.CorruptStore
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let ni = 0u64
+    while ni < 12u64 {
+        nonce[ni] = view[6u64 + ni]
+        ni += 1u64
+    }
+    let sealed = Vec.new<u8>()
+    let si = 18u64
+    while si < raw.len() {
+        sealed.push(view[si])
+        si += 1u64
+    }
+    let aad: [u8] = rel.clone()
+    let open_res = try {
+        bline.identity.open_aead(key, nonce, aad, sealed)?
+    }
+    let plain = match open_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.CorruptStore,
+    }
+    return plain
+}
+
 pub fn exists_check(path: str) -> bool needs { std.sys.Fs } fails { Error } {
     let res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
     return match res {
@@ -271,11 +484,12 @@ pub fn exists_check(path: str) -> bool needs { std.sys.Fs } fails { Error } {
 }
 
 pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
-    return match res {
+    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let raw = match res {
         .Ok(v) => v,
         .Err(_e) => fail io_fail(),
     }
+    return decrypt_store_bytes(path, raw)?
 }
 
 pub fn read_string(path: str) -> str needs { std.sys.Fs } fails { Error } {
@@ -339,12 +553,13 @@ pub fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
 /// atomically but not fsynced). Content-addressed objects are re-verified on
 /// read, so the non-durable path is used only for regenerable objects.
 priv fn atomic_write_inner(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { Error } {
+    let stored = encrypt_store_bytes(path.clone(), bytes)?
     let create_res: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, FILE_MODE)
     let af: std.sys.AtomicFile = match create_res {
         .Ok(f) => f,
         .Err(_e) => fail io_fail(),
     }
-    let write_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(af, bytes)
+    let write_res: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(af, stored.view_of())
     match write_res {
         .Ok(_) => (),
         .Err(_e) => {
@@ -571,6 +786,9 @@ priv fn append_object_index(store: Store, id: str) needs { std.sys.Fs } fails { 
     if !object_index_exists(store.clone())? {
         return
     }
+    if encryption_key_for_path(Store.object_index_path(store.clone()))? is .Some(_k) {
+        return
+    }
     let res = try {
         let fd = std.sys.Fs.open(Store.object_index_path(store.clone()), std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -594,8 +812,11 @@ pub fn Store.object_presence(store: Store) -> Map<str, bool> needs { std.sys.Fs 
     let out = Map.new<str, bool>()
     let index_path = Store.object_index_path(store.clone())
     if exists_check(index_path.clone())? {
-        let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(index_path)
-        let bytes = match read_res {
+        let bytes_res = try {
+            let b = read_bytes(index_path.clone())?
+            b
+        }
+        let bytes = match bytes_res {
             .Ok(v) => v,
             .Err(_e) => return out,
         }
@@ -604,13 +825,15 @@ pub fn Store.object_presence(store: Store) -> Map<str, bool> needs { std.sys.Fs 
             .Ok(v) => v,
             .Err(_e) => return out,
         }
-        let lines = std.text.split(text, "\n".clone())
-        for line in lines {
-            if line.len() == 64u64 && bline.snapshot.is_lower_hex(line.clone(), 64u64) {
-                out.insert(line.clone(), true)
+        if text.len() > 0u64 {
+            let lines = std.text.split(text, "\n".clone())
+            for line in lines {
+                if line.len() == 64u64 && bline.snapshot.is_lower_hex(line.clone(), 64u64) {
+                    out.insert(line.clone(), true)
+                }
             }
+            return out
         }
-        return out
     }
     let objects_dir = std.path.join(Store.bline_dir(store), "objects")
     let shard_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(objects_dir.clone())
@@ -1755,6 +1978,35 @@ pub fn Store.list_events(store: Store, lane_id: str) -> Vec<EventRecord> needs {
     return out
 }
 
+/// Enables opt-in at-rest encryption for a workspace: writes a root-level
+/// `store.key` pointer (mode 0600, outside `.bline`) naming an external key
+/// file containing 64 lowercase hex chars (32-byte key). Call before init_store.
+pub fn configure_encryption(workspace: str, key_file_path: str) needs { std.sys.Fs } fails { Error } {
+    if key_file_path.len() == 0u64 {
+        fail Error.InvalidArgument
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(key_file_path.clone())
+    let raw = match read_res {
+        .Ok(v) => v,
+        .Err(_e) => fail io_fail(),
+    }
+    let text_res: Result<str, std.Malformed> = try std.bytes.to_str(raw)
+    let text = match text_res {
+        .Ok(v) => v,
+        .Err(_e) => fail Error.InvalidArgument,
+    }
+    let key_hex = if text.len() == 65u64 && text.byte(64u64) == 10u8 {
+        text[0u64..64u64].clone()
+    } else {
+        text.clone()
+    }
+    if key_hex.len() != 64u64 || !bline.snapshot.is_lower_hex(key_hex, 64u64) {
+        fail Error.InvalidArgument
+    }
+    let ptr = std.path.join(workspace.clone(), "store.key".clone())
+    atomic_write_string(ptr, key_file_path)?
+}
+
 // ---------------------------------------------------------------------------
 // Disposable scan cache (raw JSON owned by engine; never authoritative)
 // ---------------------------------------------------------------------------
@@ -1764,7 +2016,10 @@ pub fn Store.load_scan_cache_text(store: Store) -> Option<str> needs { std.sys.F
     if exists_check(path)? == false {
         return .None
     }
-    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let read_res = try {
+        let b = read_bytes(path)?
+        b
+    }
     let bytes = match read_res {
         .Ok(b) => b,
         .Err(_e) => return .None,

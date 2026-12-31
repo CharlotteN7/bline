@@ -393,3 +393,43 @@ test "s6 worktree: materializes lane head with shared pointer and prune removes"
         assert s_load_lane(store.clone(), "lane_wt".clone())? is .None
     }
 }
+
+@tag("native")
+test "s5 encryption: opt-in at-rest ciphertext, decrypt, and wrong-key failure" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-s5-enc-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let ktd = std.r#test.TempDir.with_prefix("bline-s5-key-")?
+        defer ktd.close_quiet()
+        let key_path = std.path.join(ktd.path().clone(), "master.key".clone())
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".clone()
+        let _kw = atomic_write_mode(key_path.clone(), std.bytes.of_str(key_hex), 384u32)?
+        let _cfg = bline.store.configure_encryption(root.clone(), key_path.clone())?
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "secret.txt".clone(), "topsecret-body\n".clone())?
+        let c = checkpoint(store.clone(), "agent:test".clone(), "enc".clone())?
+        let st = status(store.clone())?
+        assert st.clean
+
+        let vault_raw = std.sys.Fs.read(bline.store.Store.vault_path(store.clone()))?
+        let vv = vault_raw.view_of()
+        assert vault_raw.len() > 34u64 && vv[0u64] == 66u8 && vv[1u64] == 76u8 && vv[2u64] == 73u8 && vv[3u64] == 78u8 && vv[4u64] == 69u8 && vv[5u64] == 49u8
+        let cp_raw = std.sys.Fs.read(bline.store.checkpoint_path(store.clone(), c.id.clone()))?
+        let cv = cp_raw.view_of()
+        assert cp_raw.len() > 34u64 && cv[0u64] == 66u8 && cv[1u64] == 76u8 && cv[2u64] == 73u8 && cv[3u64] == 78u8 && cv[4u64] == 69u8 && cv[5u64] == 49u8
+        let sc = s_read_checkpoint(store.clone(), c.id.clone())?
+        assert sc.payload.actor == "agent:test"
+
+        let bad_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".clone()
+        let _bw = atomic_write_mode(key_path.clone(), std.bytes.of_str(bad_hex), 384u32)?
+        let bad = try {
+            let _sc2 = s_read_checkpoint(store.clone(), c.id.clone())?
+            true
+        }
+        match bad {
+            .Ok(_) => assert false,
+            .Err(_e) => (),
+        }
+    }
+}

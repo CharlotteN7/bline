@@ -57,7 +57,11 @@ Operator commands are separate and intentional: `init`, `import-git`,
 `identity`, `trust`, `remote`, `mcp`, `lane` (`create`/`remove`/`list`),
 `agents` (`add`/`revoke`/`list`), `claim` (`acquire`/`renew`/`release`/`list`),
 `gc` (`--apply`; dry-run default), `events` (`list --lane LANE [--since SEQ]`),
-and `worktree` (`create`/`remove`/`list`).
+and `worktree` (`create`/`remove`/`list`). `init --key-file PATH` enables
+opt-in at-rest encryption by writing a root `store.key` pointer (0600) to an
+external 64-hex key file and encrypting `.bline` data files with
+ChaCha20-Poly1305 (deterministic nonce; content equality leaks, and Blood
+crypto is unaudited).
 `lane` creates a named per-lane head ref forked from a trusted checkpoint;
 `agents` registers per-agent public keys and lane grants; `claim` manages
 TTL path leases; `gc` is operator-only garbage collection pinned by every lane
@@ -125,14 +129,17 @@ published for it. Release archives include `README.md`, both licenses, and
 - Blood's `std.crypto` primitives and BLAKE3 are pre-alpha and unaudited.
   Signing and encryption are designed around them with no unsigned or
   plaintext fallback, but must not be treated as production-grade security.
-- The local `.bline/` store and vault are not encrypted at rest; they rely on
-  filesystem permissions and the tool sandbox. Checkpoints and synced bundles
-  contain tracked file content (encrypted only for transport bundles).
+- By default the local `.bline/` store and vault are not encrypted at rest;
+  they rely on filesystem permissions and the tool sandbox. `init --key-file
+  PATH` opts into at-rest encryption via a root `store.key` pointer (0600) to
+  an external 64-hex key file: `.bline` data files use a ChaCha20-Poly1305
+  envelope with deterministic nonce (content equality leaks) and unaudited
+  Blood crypto. Lock markers and the root `store.key` pointer remain plaintext.
 - Per-lane checkpoints and claims are available through the engine/operator
   CLI (`lane`, `agents`, `claim`) and through the closed agent tools' optional
   `lane` field (default `main`). Claims are enforced on lane-scoped safe
   writes/deletes; per-lane merge state is not implemented yet (`sync_*` and
-  `merge_*` accept only `main`), and the separate-UID sandbox/encrypted-at-rest
+  `merge_*` accept only `main`), and the separate-UID sandbox/masked-worktree
   boundary is not implemented yet.
 - Syncing grants trusted recipients access to all tracked workspace content;
   the vault, keys, trust anchors, and config are never synced.

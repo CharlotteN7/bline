@@ -25,14 +25,14 @@ test "cp5 cli: agent mirror parity, exit codes, operator commands, and leak hygi
         defer td2.close_quiet()
 
         // init
-        let code_init = cmd_init(root.clone())
+        let code_init = cmd_init(root.clone(), Vec.new<str>())
         let init_out = std.sys.Stdio.Capture.stdout_text() ?? ""
         let init_err = std.sys.Stdio.Capture.stderr_text() ?? ""
         assert code_init == 0u8
         assert init_out.contains("key_id")
         assert init_err.len() == 0u64
         cli_clear()
-        let code_init2 = cmd_init(root.clone())
+        let code_init2 = cmd_init(root.clone(), Vec.new<str>())
         let init2_err = std.sys.Stdio.Capture.stderr_text() ?? ""
         assert code_init2 == 1u8
         assert init2_err.len() > 0u64

@@ -1024,7 +1024,7 @@ pub fn scan_workspace(store: bline.store.Store, use_cache: bool) -> ScanResult n
         let dir_abs = if frame.dir_rel.len() == 0u64 { store.workspace.clone() } else { ws_path(store.clone(), frame.dir_rel.clone()) }
         let names = fs_list_names(dir_abs)?
         for name in names {
-            if name == ".bline" || name == ".git" {
+            if name == ".bline" || name == ".git" || (frame.dir_rel.len() == 0u64 && name == "store.key") {
                 continue
             }
             let rel = join_rel(frame.dir_rel.clone(), name.clone())

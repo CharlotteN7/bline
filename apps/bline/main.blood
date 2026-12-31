@@ -166,7 +166,18 @@ priv fn lock_store(store: bline.store.Store) -> bline.store.StoreLock needs { st
     }
 }
 
-pub fn cmd_init(root: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn cmd_init(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let key_opt = flag_value(args, "--key-file".clone())
+    if key_opt is .Some(kp) {
+        let cfg_res = try {
+            let _ = bline.store.configure_encryption(root.clone(), kp.clone())?
+            true
+        }
+        match cfg_res {
+            .Ok(_) => (),
+            .Err(_e) => return fail_msg("bline: init failed"),
+        }
+    }
     let res = try {
         bline.store.init_store(root.clone())?
     }
@@ -781,7 +792,7 @@ pub fn main() -> u8 needs {
     }
     let root = root_from(args.clone())
     if cmd == "init" {
-        return cmd_init(root)
+        return cmd_init(root, args)
     }
     if cmd == "import-git" {
         return cmd_import_git(root, args)
