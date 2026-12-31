@@ -56,12 +56,14 @@ remote-mutation tool. Structured agent skills ship in `.opencode/skills/`.
 Operator commands are separate and intentional: `init`, `import-git`,
 `identity`, `trust`, `remote`, `mcp`, `lane` (`create`/`remove`/`list`),
 `agents` (`add`/`revoke`/`list`), `claim` (`acquire`/`renew`/`release`/`list`),
-and `gc` (`--apply`; dry-run default).
+`gc` (`--apply`; dry-run default), and `events` (`list --lane LANE [--since SEQ]`).
 `lane` creates a named per-lane head ref forked from a trusted checkpoint;
 `agents` registers per-agent public keys and lane grants; `claim` manages
 TTL path leases; `gc` is operator-only garbage collection pinned by every lane
 head and imported peer tip, retaining reachable checkpoints, manifests, and
-objects while pruning unreachable data and expired claim tombstones. The closed agent tool set remains the 16 tools listed above;
+objects while pruning unreachable data and expired claim tombstones; `events`
+reads the append-only per-lane event log for checkpoints and claim lifecycle
+using a `--since` cursor. The closed agent tool set remains the 16 tools listed above;
 head-scoped tools accept an optional `lane` field defaulting to `main` (responses
 echo the resolved lane), while `safe_read_file`, `mask_text`, and `scan_path`
 do not accept `lane`. `sync_*` and `merge_*` currently support the `main` lane
