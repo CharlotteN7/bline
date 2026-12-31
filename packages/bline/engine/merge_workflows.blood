@@ -170,9 +170,10 @@ priv fn mf_conflict_kind(cf: Option<bline.snapshot.MergeConflict>) -> str {
     return "conflict".clone()
 }
 
-priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs } fails { Error } {
+priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     for w in writes {
         validate_rel(w.path.clone())?
+        let _claims_w = claim_preflight_for_path(store.clone(), w.path.clone())?
         preflight_path(store.clone(), w.path.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), w.path.clone()))
         if st_opt is .Some(st) {
@@ -183,6 +184,7 @@ priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, dele
     }
     for p in deletes {
         validate_rel(p.clone())?
+        let _claims_d = claim_preflight_for_path(store.clone(), p.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), p.clone()))
         if st_opt is .Some(st) {
             if st.kind != .File {
@@ -694,7 +696,7 @@ pub fn sync_merge(
 // merge_take / merge_commit / merge_abort
 // ---------------------------------------------------------------------------
 
-pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeResult needs { std.sys.Fs } fails { Error } {
+pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if side != "ours" && side != "theirs" {
         fail Error.InvalidArguments
     }
@@ -725,6 +727,7 @@ pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeRe
         mut_blob = rec.theirs_blob.clone()
         mut_exec = rec.theirs_executable
     }
+    let _claims = claim_preflight_for_path(store.clone(), path.clone())?
     let abs = ws_path(store.clone(), path.clone())
     let mut_deleted = false
     let mut_bytes = 0u64

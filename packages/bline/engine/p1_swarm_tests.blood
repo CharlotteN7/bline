@@ -184,3 +184,67 @@ test "p1 swarm: lanes, per-lane refs/locks, agent auth, and claims" {
         }
     }
 }
+
+@tag("native")
+test "p1 swarm: claims preflight blocks merge apply and merge_take" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-p1-merge-claims-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "a\n".clone())?
+        p1_write(root.clone(), "b.txt".clone(), "b\n".clone())?
+        let base = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let other_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone()
+        let _c1 = claim_acquire(store.clone(), "main".clone(), other_key.clone(), "b.txt".clone(), 60000u64)?
+        let scan = scan_workspace(store.clone(), false)?
+        let apply_res = try {
+            let _r = bline.engine.apply_manifest_to_workspace(
+                store.clone(),
+                bline.snapshot.Manifest.empty(),
+                scan.manifest.clone(),
+            )?
+            true
+        }
+        match apply_res {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "ClaimConflict",
+        }
+        assert fs_read_file(ws_path(store.clone(), "a.txt".clone()))?.len() == 2u64
+        assert fs_read_file(ws_path(store.clone(), "b.txt".clone()))?.len() == 2u64
+
+        let state = bline.store.MergeState {
+            version: bline.store.STORE_VERSION,
+            pre_merge_head: base.id.clone(),
+            target: base.id.clone(),
+            base: "".clone(),
+            conflicts: [
+                bline.store.MergeConflictRecord {
+                    path: "claimed.txt".clone(),
+                    kind: "both_added".clone(),
+                    base_blob: "".clone(),
+                    ours_blob: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+                    theirs_blob: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".clone(),
+                    base_present: false,
+                    ours_present: true,
+                    theirs_present: true,
+                    base_executable: false,
+                    ours_executable: false,
+                    theirs_executable: false,
+                    resolved: false,
+                },
+            ],
+        }
+        let _saved = bline.store.Store.save_merge_state(store.clone(), state)?
+        let _c2 = claim_acquire(store.clone(), "main".clone(), other_key.clone(), "claimed.txt".clone(), 60000u64)?
+        let take_res = try {
+            let _r = merge_take(store.clone(), "claimed.txt".clone(), "ours".clone())?
+            true
+        }
+        match take_res {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "ClaimConflict",
+        }
+        assert fs_lstat_opt(ws_path(store.clone(), "claimed.txt".clone())) is .None
+    }
+}

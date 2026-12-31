@@ -876,7 +876,7 @@ priv fn h_sync_merge(store: bline.store.Store, args_json: str) -> str needs { st
     }
     return std.json.encode(out)
 }
-priv fn h_merge_take(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
+priv fn h_merge_take(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeTakeArgs = decode_args<MergeTakeArgs>(args_json)?
     let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
     let r = bline.engine.merge_take(store, args.path, args.side)?

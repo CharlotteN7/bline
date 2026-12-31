@@ -267,14 +267,16 @@ priv fn find_checkpoint_by_id(cps: Vec<bline.snapshot.SignedCheckpoint>, id: str
 // Applying a target manifest to the live workspace (fast-forward / merge)
 // ---------------------------------------------------------------------------
 
-pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest) needs { std.sys.Fs } fails { Error } {
+pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let plan = bline.snapshot.diff_manifests(current, target)
     for e in plan.added.clone() {
         validate_rel(e.path.clone())?
+        let _claims = claim_preflight_for_path(store.clone(), e.path.clone())?
         preflight_path(store.clone(), e.path.clone())?
     }
     for e in plan.modified.clone() {
         validate_rel(e.path.clone())?
+        let _claims = claim_preflight_for_path(store.clone(), e.path.clone())?
         preflight_path(store.clone(), e.path.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), e.path.clone()))
         if st_opt is .Some(st) {
@@ -285,6 +287,7 @@ pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifes
     }
     for e in plan.deleted.clone() {
         validate_rel(e.path.clone())?
+        let _claims = claim_preflight_for_path(store.clone(), e.path.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), e.path.clone()))
         if st_opt is .Some(st) {
             if st.kind != .File {
@@ -298,7 +301,7 @@ pub fn apply_manifest_to_workspace(
     store: bline.store.Store,
     current: bline.snapshot.Manifest,
     target: bline.snapshot.Manifest,
-) -> ApplySummary needs { std.sys.Fs } fails { Error } {
+) -> ApplySummary needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     preflight_apply(store.clone(), current.clone(), target.clone())?
     let plan = bline.snapshot.diff_manifests(current, target)
     for e in plan.added.clone() {
