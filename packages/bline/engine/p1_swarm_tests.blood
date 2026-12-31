@@ -433,3 +433,30 @@ test "s5 encryption: opt-in at-rest ciphertext, decrypt, and wrong-key failure" 
         }
     }
 }
+
+@tag("native")
+test "s5 masked worktree: materializes token-only checkout without raw secrets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-s5-mask-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "secret.txt".clone(), "key=sk-abcdefghijklmnop1234\n".clone())?
+        let c = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let lane_id = "lane_mask".clone()
+        let _lane = lane_create(store.clone(), lane_id.clone(), .Some(c.id.clone()), .None)?
+        let wtd = std.r#test.TempDir.with_prefix("bline-s5-mask-out-")?
+        defer wtd.close_quiet()
+        let wt_path = std.path.join(wtd.path().clone(), "checkout".clone())
+        let lane = worktree_create_masked(store.clone(), lane_id.clone(), .Some(wt_path.clone()))?
+        assert lane.worktree == .Some(wt_path.clone())
+        let masked = std.sys.Fs.read_text(std.path.join(wt_path.clone(), "secret.txt".clone()))?
+        assert masked.contains("[SECRET_1]")
+        assert !masked.contains("sk-abcdefghijklmnop1234")
+        let raw = std.sys.Fs.read_text(std.path.join(root.clone(), "secret.txt".clone()))?
+        assert raw.contains("sk-abcdefghijklmnop1234")
+        let removed = worktree_remove(store.clone(), lane_id.clone())?
+        assert removed.worktree is .None
+        assert !fs_exists(wt_path.clone())?
+    }
+}

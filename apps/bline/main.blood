@@ -572,9 +572,14 @@ pub fn cmd_worktree(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.
             return usage_fail()
         }
         let lane_id = args[2u64].clone()
-        let path_opt = flag_value(args, "--path".clone())
+        let path_opt = flag_value(args.clone(), "--path".clone())
+        let masked = flag_present(args, "--masked".clone())
         let res = try {
-            let r = bline.engine.worktree_create(store, lane_id, path_opt)?
+            let r = if masked {
+                bline.engine.worktree_create_masked(store, lane_id, path_opt)?
+            } else {
+                bline.engine.worktree_create(store, lane_id, path_opt)?
+            }
             r.clone()
         }
         match res {

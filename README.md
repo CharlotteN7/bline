@@ -69,7 +69,9 @@ head and imported peer tip, retaining reachable checkpoints, manifests, and
 objects while pruning unreachable data and expired claim tombstones; `events`
 reads the append-only per-lane event log for checkpoints and claim lifecycle
 using a `--since` cursor; `worktree` materializes a lane head into a checkout
-directory with a shared `.bline` pointer. The closed agent tool set remains the 16 tools listed above;
+directory with a shared `.bline` pointer, and `worktree create --masked`
+writes a token-only checkout for read/review convenience (not a build/test
+sandbox or security boundary). The closed agent tool set remains the 16 tools listed above;
 head-scoped tools accept an optional `lane` field defaulting to `main` (responses
 echo the resolved lane), while `safe_read_file`, `mask_text`, and `scan_path`
 do not accept `lane`. `sync_*` and `merge_*` currently support the `main` lane
@@ -147,6 +149,8 @@ published for it. Release archives include `README.md`, both licenses, and
   service. HTTP transport, key rotation, and alternate merge bases are
   deferred. The `worktree` command is implemented as a lane checkout backend
   (native-worktree implied-lane `LaneMismatch` mode is still pending).
+  Masked worktrees are token-only read/review conveniences, not a security
+  boundary; a separate-UID socket proxy is not implemented yet.
   Operator-only `gc` is implemented with a
   dry-run default and `--apply` to prune unreachable checkpoints/objects and
   expired claim tombstones while retaining all lane heads and peer tips.

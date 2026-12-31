@@ -2162,6 +2162,75 @@ pub fn worktree_create(store: bline.store.Store, lane_id: str, path: Option<str>
     return updated
 }
 
+pub fn worktree_create_masked(store: bline.store.Store, lane_id: str, path: Option<str>) -> bline.identity.LaneRecord needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !bline.identity.valid_id_token(lane_id.clone()) || lane_id == "main" {
+        fail Error.InvalidArguments
+    }
+    let lock = s_acquire_lock(store.clone())?
+    defer bline.store.Store.release_lock(lock)
+    let lane_opt = s_load_lane(store.clone(), lane_id.clone())?
+    let .Some(lane) = lane_opt else { fail Error.LaneNotFound }
+    if lane.worktree is .Some(_w) {
+        fail Error.WorktreeExists
+    }
+    let default_path = std.path.join(std.path.join(std.path.join(store.workspace.clone(), ".bline".clone()), "worktrees".clone()), lane_id.clone())
+    let wt_path = if path is .Some(p) { p.clone() } else { default_path }
+    if fs_exists(wt_path.clone())? {
+        fail Error.WorktreeExists
+    }
+    let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(wt_path.clone())
+    match mk_res {
+        .Ok(_) => (),
+        .Err(_e) => fail Error.IoFailure,
+    }
+    let shared_bline = std.path.join(store.workspace.clone(), ".bline".clone())
+    let pointer_path = std.path.join(wt_path.clone(), ".bline".clone())
+    atomic_write_mode(pointer_path, std.bytes.of_str(shared_bline), 384u32)?
+    let mut_vault = s_load_vault(store.clone())?
+    let vault_before = mut_vault.entries.len()
+    let head_opt = s_load_head_lane(store.clone(), lane_id.clone())?
+    if head_opt is .Some(hid) {
+        let manifest = read_checkpoint_manifest(store.clone(), hid)?
+        for e in manifest.entries.clone() {
+            validate_rel(e.path.clone())?
+            let abs = std.path.join(wt_path.clone(), e.path.clone())
+            let parent_dir = std.path.parent(abs.clone()) ?? ""
+            if parent_dir.len() > 0u64 {
+                let pmk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent_dir)
+                match pmk {
+                    .Ok(_) => (),
+                    .Err(_e) => fail Error.IoFailure,
+                }
+            }
+            let bytes = s_read_object(store.clone(), e.blob.clone())?
+            let mode = if e.executable { 493u32 } else { 420u32 }
+            let text_res: Result<str, std.Malformed> = try std.bytes.to_str(bytes.clone())
+            match text_res {
+                .Ok(txt) => {
+                    let masked_res = bline.mask.mask_text(txt, mut_vault.clone())
+                    mut_vault = masked_res.vault.clone()
+                    atomic_write_mode(abs.clone(), std.bytes.of_str(masked_res.masked.clone()), mode)?
+                },
+                .Err(_e) => atomic_write_mode(abs.clone(), bytes.clone(), mode)?,
+            }
+        }
+    }
+    if mut_vault.entries.len() != vault_before {
+        s_save_vault(store.clone(), mut_vault.clone())?
+    }
+    let updated = bline.identity.LaneRecord {
+        version: lane.version,
+        lane_id: lane.lane_id.clone(),
+        base: lane.base.clone(),
+        allowed_keys: lane.allowed_keys.clone(),
+        agent: lane.agent.clone(),
+        worktree: .Some(wt_path.clone()),
+        created_at_ms: lane.created_at_ms,
+    }
+    s_save_lane(store.clone(), updated.clone())?
+    return updated
+}
+
 pub fn worktree_remove(store: bline.store.Store, lane_id: str) -> bline.identity.LaneRecord needs { std.sys.Fs } fails { Error } {
     if !bline.identity.valid_id_token(lane_id.clone()) || lane_id == "main" {
         fail Error.InvalidArguments
