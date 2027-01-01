@@ -140,8 +140,7 @@ published for it. Release archives include `README.md`, both licenses, and
   CLI (`lane`, `agents`, `claim`) and through the closed agent tools' optional
   `lane` field (default `main`). Claims are enforced on lane-scoped safe
   writes/deletes; per-lane merge state is implemented for `sync_merge` and
-  `merge_*`, while `sync_push` and `sync_pull` currently support the `main`
-  lane only. The separate-UID Unix socket proxy primitive is implemented
+  `merge_*`; all sync and merge tools accept an optional `lane` field (default `main`). The separate-UID Unix socket proxy primitive is implemented
   (`proxy serve`/`proxy call`, 0600 socket), but bline does not drop UIDs or
   enforce a container sandbox itself; masked worktrees are read/review
   conveniences, and `.bline` permissions remain 0700/0600.
