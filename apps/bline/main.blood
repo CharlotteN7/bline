@@ -239,7 +239,7 @@ pub fn cmd_import_git(root: str, args: Vec<str>) -> u8 needs {
 }
 
 pub fn cmd_identity_show(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let res = try {
         let rec = bline.engine.s_load_identity(store)?
         rec.public.clone()
@@ -281,7 +281,7 @@ pub fn cmd_trust_add(root: str, args: Vec<str>) -> u8 needs {
         .Ok(v) => v,
         .Err(_e) => return fail_msg("bline: trust add failed"),
     }
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let lock = match try { lock_store(store.clone())? } {
         .Ok(l) => l,
         .Err(_e) => return fail_msg("bline: trust add failed"),
@@ -329,7 +329,7 @@ pub fn cmd_trust_revoke(root: str, key_id: str) -> u8 needs {
     std.sys.Clock,
     std.sys.Stdio,
 } {
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let lock = match try { lock_store(store.clone())? } {
         .Ok(l) => l,
         .Err(_e) => return fail_msg("bline: trust revoke failed"),
@@ -369,7 +369,7 @@ pub fn cmd_trust_revoke(root: str, key_id: str) -> u8 needs {
 }
 
 pub fn cmd_trust_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let trust_res = try {
         let t = bline.engine.s_load_trust(store)?
         t.clone()
@@ -398,7 +398,7 @@ pub fn cmd_remote_add(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
     if recipients.len() == 0u64 || !hub.starts_with("/") {
         return usage_fail()
     }
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let lock = match try { lock_store(store.clone())? } {
         .Ok(l) => l,
         .Err(_e) => return fail_msg("bline: remote add failed"),
@@ -428,7 +428,7 @@ pub fn cmd_remote_add(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
 }
 
 pub fn cmd_remote_list(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let res = try {
         let remotes = bline.engine.s_load_remotes(store)?
         remotes.clone()
@@ -456,7 +456,7 @@ pub fn cmd_lane(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clo
         return usage_fail()
     }
     let sub = args[1u64].clone()
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     if sub == "create" {
         if args.len() < 3u64 {
             return usage_fail()
@@ -505,7 +505,7 @@ pub fn cmd_agents(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
         return usage_fail()
     }
     let sub = args[1u64].clone()
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     if sub == "add" {
         if args.len() < 3u64 {
             return usage_fail()
@@ -566,7 +566,7 @@ pub fn cmd_worktree(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.
         return usage_fail()
     }
     let sub = args[1u64].clone()
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     if sub == "create" {
         if args.len() < 3u64 {
             return usage_fail()
@@ -619,7 +619,7 @@ pub fn cmd_claim(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Cl
         return usage_fail()
     }
     let sub = args[1u64].clone()
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     if sub == "acquire" {
         let path_opt = flag_value(args.clone(), "--path".clone())
         let ttl_opt = flag_value(args.clone(), "--ttl".clone())
@@ -706,7 +706,7 @@ pub fn cmd_events(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
         .Some(s) => match parse_u64_dec(s) { .Some(v) => v, .None => return usage_fail() },
         .None => 0u64,
     }
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let res = try {
         let r = bline.engine.events_since(store, lane, since)?
         r.clone()
@@ -720,7 +720,7 @@ pub fn cmd_events(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
 pub fn cmd_gc(root: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let apply = flag_present(args, "--apply".clone())
     let dry_run = !apply
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let res = try {
         let r = bline.engine.gc(store, dry_run)?
         r.clone()

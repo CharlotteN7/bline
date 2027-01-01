@@ -177,7 +177,7 @@ pub fn build_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 // ---------------------------------------------------------------------------
 
 pub fn run_server(root: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    let store = bline.store.Store { workspace: root.clone() }
+    let store = bline.store.Store.open(root.clone())
     let startup = try {
         let cfg = bline.engine.s_load_config(store.clone())?
         cfg.clone()

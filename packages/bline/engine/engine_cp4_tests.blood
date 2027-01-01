@@ -383,7 +383,7 @@ test "cp4 engine: import_git adopts a real git CLI repository with sample fixtur
         assert imp.metadata_found
         assert imp.files == 4u64
         assert imp.message.contains("git import: ".clone())
-        let store = bline.store.Store { workspace: root.clone() }
+        let store = bline.store.Store { workspace: root.clone(), store_root: "".clone() }
         let st = status(store.clone())?
         assert st.clean
         assert st.head == .Some(imp.checkpoint_id.clone())

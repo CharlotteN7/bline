@@ -810,6 +810,33 @@ pub fn s_require_lane(store: bline.store.Store, lane_id: str) -> str needs { std
     return lane_id.clone()
 }
 
+pub fn s_implied_lane(store: bline.store.Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for l in s_list_lanes(store.clone())? {
+        if l.worktree is .Some(w) {
+            if w == store.workspace {
+                return .Some(l.lane_id.clone())
+            }
+        }
+    }
+    return .None
+}
+
+pub fn s_choose_lane(store: bline.store.Store, requested: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
+    let implied = s_implied_lane(store.clone())?
+    if implied is .Some(imp) {
+        if requested is .Some(req) {
+            if req != imp {
+                fail Error.LaneMismatch
+            }
+        }
+        return imp.clone()
+    }
+    if requested is .Some(req) {
+        return req.clone()
+    }
+    return "main".clone()
+}
+
 pub fn s_list_lanes(store: bline.store.Store) -> Vec<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
     let res = try {
         bline.store.Store.list_lanes(store)?
@@ -2166,7 +2193,7 @@ pub fn worktree_create(store: bline.store.Store, lane_id: str, path: Option<str>
         .Ok(_) => (),
         .Err(_e) => fail Error.IoFailure,
     }
-    let shared_bline = std.path.join(store.workspace.clone(), ".bline".clone())
+    let shared_bline = bline.store.Store.bline_dir(store.clone())
     let pointer_path = std.path.join(wt_path.clone(), ".bline".clone())
     atomic_write_mode(pointer_path, std.bytes.of_str(shared_bline), 384u32)?
     let head_opt = s_load_head_lane(store.clone(), lane_id.clone())?

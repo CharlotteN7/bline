@@ -147,7 +147,7 @@ published for it. Release archives include `README.md`, both licenses, and
 - The MVP remote is a file-backed shared-directory hub, not a network
   service. HTTP transport, key rotation, and alternate merge bases are
   deferred. The `worktree` command is implemented as a lane checkout backend
-  (native-worktree implied-lane `LaneMismatch` mode is still pending).
+  (native-worktree roots resolve the shared `.bline` pointer and imply their lane; a mismatched explicit lane fails `LaneMismatch`).
   Masked worktrees are token-only read/review conveniences, not a security
   boundary; a separate-UID socket proxy is not implemented yet.
   Operator-only `gc` is implemented with a

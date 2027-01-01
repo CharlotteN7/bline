@@ -571,3 +571,34 @@ test "s6 per-lane merge state: lane states are isolated from main" {
         match r2 { .Ok(_) => assert false, .Err(e) => assert error_code(e) == "NoPendingMerge" }
     }
 }
+
+@tag("native")
+test "s6 native worktree: pointer resolves store and implied lane mismatch fails" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-native-wt-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "one\n".clone())?
+        let cp = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let _lane = bline.engine.lane_create(store.clone(), "lane_native".clone(), .Some(cp.id.clone()), .None)?
+        let wtd = std.r#test.TempDir.with_prefix("bline-native-wt-out-")?
+        defer wtd.close_quiet()
+        let wt_path = std.path.join(wtd.path().clone(), "checkout".clone())
+        let _rec = bline.engine.worktree_create(store.clone(), "lane_native".clone(), .Some(wt_path.clone()))?
+        let wt_store = bline.store.Store.open(wt_path.clone())
+        assert bline.store.Store.bline_dir(wt_store.clone()) == std.path.join(root.clone(), ".bline".clone())
+        assert s_choose_lane(wt_store.clone(), .None)? == "lane_native"
+        assert s_choose_lane(wt_store.clone(), .Some("lane_native".clone()))? == "lane_native"
+        let bad = try {
+            let _x = s_choose_lane(wt_store.clone(), .Some("main".clone()))?
+            true
+        }
+        match bad {
+            .Ok(_) => assert false,
+            .Err(e) => assert error_code(e) == "LaneMismatch",
+        }
+        let st = status_lane(wt_store.clone(), "lane_native".clone())?
+        assert st.clean
+    }
+}

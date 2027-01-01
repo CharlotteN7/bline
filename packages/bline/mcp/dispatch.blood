@@ -602,8 +602,8 @@ priv fn decode_args<T: std.Json>(raw: str) -> T fails { bline.engine.Error } {
 // Handlers
 // ---------------------------------------------------------------------------
 
-priv fn need_store(root: str) -> bline.store.Store {
-    return bline.store.Store { workspace: root.clone() }
+priv fn need_store(root: str) -> bline.store.Store needs { std.sys.Fs } {
+    return bline.store.Store.open(root.clone())
 }
 
 priv fn h_safe_read(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
@@ -619,7 +619,7 @@ priv fn h_safe_read(store: bline.store.Store, args_json: str) -> str needs { std
 
 priv fn h_safe_write(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: WriteFileArgs = decode_args<WriteFileArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.safe_write_file_lane(store, args.path, args.content, lane.clone())?
     let out = SafeWriteJson {
         lane: lane,
@@ -630,7 +630,7 @@ priv fn h_safe_write(store: bline.store.Store, args_json: str) -> str needs { st
 }
 priv fn h_safe_delete(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: PathLaneArgs = decode_args<PathLaneArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.safe_delete_file_lane(store, args.path, lane.clone())?
     let out = SafeDeleteJson { lane: lane, path: r.path, deleted: r.deleted, bytes: r.bytes, checkpoint: r.checkpoint }
     return std.json.encode(out)
@@ -735,7 +735,7 @@ priv fn h_scan_path(store: bline.store.Store, args_json: str) -> str needs { std
 
 priv fn h_checkpoint(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: CheckpointArgs = decode_args<CheckpointArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let msg = opt_str(args.message)
     let r = bline.engine.checkpoint_lane(store, "agent:checkpoint".clone(), msg, lane.clone())?
     let out = CheckpointJson {
@@ -750,7 +750,7 @@ priv fn h_checkpoint(store: bline.store.Store, args_json: str) -> str needs { st
 }
 priv fn h_status(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
     let args: StatusArgs = decode_args<StatusArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.status_lane(store, lane.clone())?
     let total_a = r.added.len()
     let total_m = r.modified.len()
@@ -769,7 +769,7 @@ priv fn h_status(store: bline.store.Store, args_json: str) -> str needs { std.sy
 }
 priv fn h_diff(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: DiffArgs = decode_args<DiffArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.diff_workspace_lane(store, args.checkpoint, lane.clone())?
     let entries = Vec.new<DiffEntryJson>()
     for e in r.entries.clone() {
@@ -780,7 +780,7 @@ priv fn h_diff(store: bline.store.Store, args_json: str) -> str needs { std.sys.
 }
 priv fn h_log(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs } fails { bline.engine.Error } {
     let args: LogArgs = decode_args<LogArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let limit = if args.limit is .Some(v) { v } else { 20u64 }
     let r = bline.engine.log_lane(store, limit, lane.clone())?
     let entries = Vec.new<LogEntryJson>()
@@ -795,7 +795,7 @@ priv fn h_log(store: bline.store.Store, args_json: str) -> str needs { std.sys.F
 }
 priv fn h_rewind(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: RewindArgs = decode_args<RewindArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let dry = if args.dry_run is .Some(v) { v } else { true }
     let confirm = if args.confirm is .Some(v) { v } else { false }
     let r = bline.engine.rewind_lane(store, args.checkpoint, dry, confirm, lane.clone())?
@@ -810,7 +810,7 @@ priv fn h_rewind(store: bline.store.Store, args_json: str) -> str needs { std.sy
 }
 priv fn h_sync_push(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bline.engine.Error } {
     let args: SyncPushArgs = decode_args<SyncPushArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = require_main_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.sync_push(store, args.remote, "agent:sync_push".clone())?
     let recips = Vec.new<PushRecipientJson>()
     for p in r.recipients.clone() {
@@ -838,7 +838,7 @@ priv fn map_pull_reports(items: Vec<bline.engine.PullBundleReport>) -> Vec<PullR
 
 priv fn h_sync_pull(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: SyncPullArgs = decode_args<SyncPullArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = require_main_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let dry = if args.dry_run is .Some(v) { v } else { false }
     let r = bline.engine.sync_pull(store, args.remote, dry)?
     let peers = Vec.new<PeerJson>()
@@ -856,7 +856,7 @@ priv fn h_sync_pull(store: bline.store.Store, args_json: str) -> str needs { std
 }
 priv fn h_sync_merge(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: SyncMergeArgs = decode_args<SyncMergeArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let dry = if args.dry_run is .Some(v) { v } else { true }
     let msg = opt_str(args.message)
     let r = bline.engine.sync_merge_lane(store, args.peer, args.checkpoint, dry, msg, lane.clone())?
@@ -878,21 +878,21 @@ priv fn h_sync_merge(store: bline.store.Store, args_json: str) -> str needs { st
 }
 priv fn h_merge_take(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeTakeArgs = decode_args<MergeTakeArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.merge_take_lane(store, args.path, args.side, lane.clone())?
     let out = MergeTakeJson { lane: lane, path: r.path, side: r.side, deleted: r.deleted, bytes: r.bytes, remaining: r.remaining }
     return std.json.encode(out)
 }
 priv fn h_merge_commit(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeCommitArgs = decode_args<MergeCommitArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.merge_commit_lane(store, "agent:merge_commit".clone(), opt_str(args.message), lane.clone())?
     let out = MergeCommitJson { lane: lane, checkpoint: r.checkpoint, head: r.head, files: r.files }
     return std.json.encode(out)
 }
 priv fn h_merge_abort(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeAbortArgs = decode_args<MergeAbortArgs>(args_json)?
-    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let r = bline.engine.merge_abort_lane(store, lane.clone())?
     let out = MergeAbortJson {
         lane: lane,

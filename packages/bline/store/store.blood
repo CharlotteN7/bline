@@ -103,13 +103,51 @@ pub fn validate_config(config: Config) -> Option<Error> {
 
 pub struct Store {
     pub workspace: str,
+    pub store_root: str,
 }
 
-pub fn Store.open(workspace: str) -> Store {
-    return Store { workspace: workspace.clone() }
+priv fn trim_pointer_text(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 {
+        let b = text.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 || b == 32u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    return text[0u64..end].clone()
+}
+
+pub fn Store.open(workspace: str) -> Store needs { std.sys.Fs } {
+    let candidate = std.path.join(workspace.clone(), ".bline".clone())
+    let read_res = try {
+        let b = std.sys.Fs.read(candidate)?
+        b
+    }
+    return match read_res {
+        .Ok(bytes) => {
+            let tr: Result<str, std.Malformed> = try std.bytes.to_str(bytes.view_of())
+            match tr {
+                .Ok(text) => {
+                    let trimmed = trim_pointer_text(text)
+                    if trimmed.len() == 0u64 {
+                        Store { workspace: workspace.clone(), store_root: "".clone() }
+                    } else {
+                        Store { workspace: workspace.clone(), store_root: trimmed }
+                    }
+                },
+                .Err(_e) => Store { workspace: workspace.clone(), store_root: "".clone() },
+            }
+        },
+        .Err(_e) => Store { workspace: workspace.clone(), store_root: "".clone() },
+    }
 }
 
 pub fn Store.bline_dir(store: Store) -> str {
+    if store.store_root.len() > 0u64 {
+        return store.store_root.clone()
+    }
     return std.path.join(store.workspace, ".bline")
 }
 
@@ -657,7 +695,7 @@ pub fn Store.acquire_ref_lock(store: Store, lane_id: str) -> StoreLock needs { s
 // ---------------------------------------------------------------------------
 
 pub fn init_store(workspace: str) -> Store needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    let store = Store { workspace: workspace.clone() }
+    let store = Store { workspace: workspace.clone(), store_root: "".clone() }
     let root = Store.bline_dir(store)
     if exists_check(root)? {
         fail Error.AlreadyInitialized
