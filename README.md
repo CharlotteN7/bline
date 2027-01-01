@@ -140,8 +140,7 @@ published for it. Release archives include `README.md`, both licenses, and
   CLI (`lane`, `agents`, `claim`) and through the closed agent tools' optional
   `lane` field (default `main`). Claims are enforced on lane-scoped safe
   writes/deletes; per-lane merge state is not implemented yet (`sync_*` and
-  `merge_*` accept only `main`), and the separate-UID sandbox/masked-worktree
-  boundary is not implemented yet.
+  `merge_*` accept only `main`), the separate-UID Unix socket proxy primitive is implemented (`proxy serve`/`proxy call`, 0600 socket), but bline does not drop UIDs or enforce a container sandbox itself; masked worktrees are read/review conveniences, and `.bline` permissions remain 0700/0600.
 - Syncing grants trusted recipients access to all tracked workspace content;
   the vault, keys, trust anchors, and config are never synced.
 - The MVP remote is a file-backed shared-directory hub, not a network

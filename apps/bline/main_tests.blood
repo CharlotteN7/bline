@@ -5,3 +5,36 @@ test "cp0 cli skeleton loads" {
     assert bline.engine.core_ready()
     assert bline.mcp.core_ready()
 }
+
+test "proxy protocol: request and response framing round-trips" {
+    let req = proxy_encode_request("status".clone(), "{\"lane\":\"main\"}".clone())
+    let parsed = proxy_parse_tool_request(req)
+    assert parsed is .Some
+    match parsed {
+        .Some(pair) => {
+            let (tool, args) = pair
+            assert tool == "status"
+            assert args == "{\"lane\":\"main\"}"
+        },
+        .None => assert false,
+    }
+    let ok = proxy_parse_response("0\n{\"lane\":\"main\"}\n".clone())
+    match ok {
+        .Some(pair) => {
+            let (is_err, payload) = pair
+            assert !is_err
+            assert payload == "{\"lane\":\"main\"}"
+        },
+        .None => assert false,
+    }
+    let err = proxy_parse_response("1\n{\"code\":\"Busy\"}\n".clone())
+    match err {
+        .Some(pair) => {
+            let (is_err, payload) = pair
+            assert is_err
+            assert payload == "{\"code\":\"Busy\"}"
+        },
+        .None => assert false,
+    }
+    assert proxy_parse_response("bad".clone()) is .None
+}

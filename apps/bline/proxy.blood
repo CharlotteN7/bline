@@ -1,0 +1,241 @@
+namespace bline;
+
+priv fn proxy_find_byte(data: [u8], from: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < data.len() {
+        if data[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn proxy_count_newlines(data: [u8]) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < data.len() {
+        if data[i] == 10u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    return count
+}
+
+priv fn proxy_read_request(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let done = false
+    while !done {
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0u64 {
+            done = true
+        } else if proxy_count_newlines(buf.view_of()) >= 2u64 {
+            done = true
+        }
+    }
+    let tr: Result<str, std.Malformed> = try std.bytes.to_str(buf.view_of())
+    return match tr {
+        .Ok(text) => text,
+        .Err(_e) => "".clone(),
+    }
+}
+
+priv fn proxy_write_response(fd: std.os.Fd, is_error: bool, payload: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resp = if is_error { "1\n".clone() } else { "0\n".clone() }
+    resp.push(payload.clone())
+    resp.push("\n".clone())
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str(resp))?
+}
+
+pub fn proxy_read_all(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let done = false
+    while !done {
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0u64 {
+            done = true
+        }
+    }
+    let tr: Result<str, std.Malformed> = try std.bytes.to_str(buf.view_of())
+    return match tr {
+        .Ok(text) => text,
+        .Err(_e) => "".clone(),
+    }
+}
+
+pub fn proxy_encode_request(tool: str, args_json: str) -> str {
+    let out = tool.clone()
+    out.push("\n".clone())
+    out.push(args_json.clone())
+    out.push("\n".clone())
+    return out
+}
+
+pub fn proxy_parse_tool_request(raw: str) -> Option<(str, str)> {
+    let bytes: [u8] = raw.clone()
+    let first_opt = proxy_find_byte(bytes, 0u64, 10u8)
+    let first = first_opt ?? 0u64
+    if first_opt is .None {
+        return .None
+    }
+    let second_opt = proxy_find_byte(bytes, first + 1u64, 10u8)
+    let second = second_opt ?? 0u64
+    if second_opt is .None || second <= first {
+        return .None
+    }
+    let tool = raw[0u64..first].clone()
+    let args = raw[first + 1u64..second].clone()
+    return .Some((tool, args))
+}
+
+pub fn proxy_parse_response(raw: str) -> Option<(bool, str)> {
+    if raw.len() < 2u64 {
+        return .None
+    }
+    let first = raw.byte(0u64)
+    let is_error = if first == 49u8 {
+        true
+    } else if first == 48u8 {
+        false
+    } else {
+        return .None
+    }
+    if raw.byte(1u64) != 10u8 {
+        return .None
+    }
+    let body = raw[2u64..raw.len()].clone()
+    let end = if body.len() > 0u64 && body.byte(body.len() - 1u64) == 10u8 {
+        body.len() - 1u64
+    } else {
+        body.len()
+    }
+    return .Some((is_error, body[0u64..end].clone()))
+}
+
+pub fn proxy_serve_once(root: str, socket_path: str) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen_with_mode(socket_path.clone(), 8, 384u32)?
+    defer std.sys.Fs.close_quiet(move listener)
+    let conn = std.sys.Unix.accept(listener)?
+    defer std.sys.Fs.close_quiet(move conn)
+    let raw = proxy_read_request(conn)?
+    let parsed = proxy_parse_tool_request(raw)
+    let out = match parsed {
+        .Some(pair) => {
+            let (tool, args) = pair
+            bline.mcp.dispatch(root, tool, args)
+        },
+        .None => bline.mcp.error_outcome("InvalidArguments".clone()),
+    }
+    proxy_write_response(conn, out.is_error, out.payload_json.clone())?
+}
+
+priv fn proxy_serve_loop(root: str, socket_path: str) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen_with_mode(socket_path.clone(), 8, 384u32)?
+    defer std.sys.Fs.close_quiet(move listener)
+    while true {
+        let conn = std.sys.Unix.accept(listener)?
+        defer std.sys.Fs.close_quiet(move conn)
+        let raw = proxy_read_request(conn)?
+        let parsed = proxy_parse_tool_request(raw)
+        let out = match parsed {
+            .Some(pair) => {
+                let (tool, args) = pair
+                bline.mcp.dispatch(root.clone(), tool, args)
+            },
+            .None => bline.mcp.error_outcome("InvalidArguments".clone()),
+        }
+        proxy_write_response(conn, out.is_error, out.payload_json.clone())?
+    }
+}
+
+priv fn proxy_client_call(socket_path: str, tool: str, args_json: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
+    let req = proxy_encode_request(tool, args_json)
+    let conn = std.sys.Unix.connect(socket_path)?
+    defer std.sys.Fs.close_quiet(move conn)
+    let _ = std.sys.Fs.write_all(conn, std.bytes.of_str(req))?
+    let raw = proxy_read_all(conn)?
+    let parsed = proxy_parse_response(raw)
+    match parsed {
+        .Some(pair) => {
+            let (is_err, payload) = pair
+            write_stdout(payload)
+            if is_err {
+                return 1u8
+            }
+            return 0u8
+        },
+        .None => {
+            let _ = fail_msg("bline: invalid proxy response")
+            return 1u8
+        },
+    }
+}
+
+pub fn cmd_proxy(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix } {
+    if args.len() < 2u64 {
+        return usage_fail()
+    }
+    let sub = args[1u64].clone()
+    let socket_opt = flag_value(args.clone(), "--socket".clone())
+    let .Some(socket_path) = socket_opt else { return usage_fail() }
+    if sub == "serve" {
+        let root = root_from(args.clone())
+        let once = flag_present(args, "--once".clone())
+        let res = try {
+            if once {
+                proxy_serve_once(root.clone(), socket_path.clone())?
+            } else {
+                proxy_serve_loop(root.clone(), socket_path.clone())?
+            }
+            true
+        }
+        return match res {
+            .Ok(_) => 0u8,
+            .Err(_e) => fail_msg("bline: proxy serve failed"),
+        }
+    }
+    if sub == "call" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let tool = "".clone()
+        let i = 2u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--socket" {
+                i += 2u64
+            } else if a.starts_with("--".clone()) {
+                i += 1u64
+            } else {
+                tool = a.clone()
+                i = args.len()
+            }
+        }
+        if tool.len() == 0u64 {
+            return usage_fail()
+        }
+        let in_res = try {
+            let b = std.sys.Stdio.read_all_bytes(4_194_304u64)?
+            b.clone()
+        }
+        let in_bytes = match in_res {
+            .Ok(b) => b,
+            .Err(_e) => return fail_msg("bline: proxy failed to read input"),
+        }
+        let tr: Result<str, std.Malformed> = try std.bytes.to_str(in_bytes.view_of())
+        let text = match tr {
+            .Ok(t) => t,
+            .Err(_e) => return fail_msg("bline: proxy input is not valid UTF-8"),
+        }
+        let call_res = try {
+            let code = proxy_client_call(socket_path.clone(), tool.clone(), text.clone())?
+            code
+        }
+        return match call_res {
+            .Ok(code) => code,
+            .Err(_e) => fail_msg("bline: proxy call failed"),
+        }
+    }
+    return usage_fail()
+}
