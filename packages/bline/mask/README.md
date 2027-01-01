@@ -100,3 +100,12 @@ matching `[A-Z][A-Z0-9]{0,15}`; vault records carry version `1`).
 - The core does not encrypt the vault; protection at rest depends on CP4 file
   permissions and sandboxing. Blood crypto (used in later cores) is pre-alpha
   and unaudited.
+
+## Security and limits
+
+- BLAKE3 and related Blood crypto primitives used by adjacent packages are
+  pre-alpha and unaudited; do not treat the project as production-grade
+  security.
+- Never store real secrets, fixture secrets, or private keys in tracked files.
+- This package is a pure core with no host effects and is never exposed as an
+  agent-callable raw-secret restore tool.
