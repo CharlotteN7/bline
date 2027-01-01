@@ -57,15 +57,15 @@ priv fn schema_sync_pull() -> str {
 }
 
 priv fn schema_sync_merge() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"peer\":{\"type\":\"string\",\"description\":\"Trusted peer key id or label\"},\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id; provide exactly one of peer or checkpoint\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true\"},\"message\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"peer\":{\"type\":\"string\",\"description\":\"Trusted peer key id or label\"},\"checkpoint\":{\"type\":\"string\",\"description\":\"Target checkpoint id; provide exactly one of peer or checkpoint\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to true\"},\"message\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_merge_commit() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional merge commit message\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Optional merge commit message\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"additionalProperties\":false}"
 }
 
 priv fn schema_merge_take() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"ours\",\"theirs\"]},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"required\":[\"path\",\"side\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"ours\",\"theirs\"]},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"required\":[\"path\",\"side\"],\"additionalProperties\":false}"
 }
 
 priv fn make_tool(
@@ -161,7 +161,7 @@ pub fn build_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     )?)
     tools.push(make_tool(
         "merge_abort",
-        "Abort a pending merge: clear merge state and restore the pre-merge state via append-only pre_restore and rewind checkpoints. Fails NoPendingMerge when no merge is pending. Optional lane defaults to main; currently main only.",
+        "Abort a pending merge: clear merge state and restore the pre-merge state via append-only pre_restore and rewind checkpoints. Fails NoPendingMerge when no merge is pending. Optional lane defaults to main.",
         schema_lane_only(), false, true, false,
     )?)
     tools.push(make_tool(

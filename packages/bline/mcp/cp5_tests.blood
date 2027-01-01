@@ -209,6 +209,6 @@ test "s4 dispatch: lane field, lane scoping, and lane errors" {
         assert push.payload_json.contains("\"code\":\"InvalidArguments\"")
         let ab = dispatch(root.clone(), "merge_abort".clone(), "{\"lane\":\"lane_s4\"}".clone())
         assert ab.is_error
-        assert ab.payload_json.contains("\"code\":\"InvalidArguments\"")
+        assert ab.payload_json.contains("\"code\":\"NoPendingMerge\"")
     }
 }

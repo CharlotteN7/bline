@@ -1651,6 +1651,52 @@ pub fn Store.clear_merge_state(store: Store) needs { std.sys.Fs } fails { Error 
 // Lanes, agent registry, and path claims (P1 swarm primitives)
 // ---------------------------------------------------------------------------
 
+pub fn Store.load_merge_state_lane(store: Store, lane_id: str) -> Option<MergeState> needs { std.sys.Fs } fails { Error } {
+    let path = if lane_id == "main" {
+        Store.merge_path(store.clone())
+    } else {
+        Store.lane_merge_path(store.clone(), lane_id)
+    }
+    if exists_check(path.clone())? == false {
+        return .None
+    }
+    let text = read_string(path)?
+    let state: MergeState = try {
+        std.json.decode(text.clone())?
+    } catch {
+        e => { let _shown = std.text.show(e); fail Error.CorruptStore }
+    }
+    if validate_merge_state(state.clone()) is .Some(err) {
+        fail err
+    }
+    if std.json.encode(state.clone()) != text {
+        fail Error.CorruptStore
+    }
+    return .Some(state)
+}
+
+pub fn Store.save_merge_state_lane(store: Store, lane_id: str, state: MergeState) needs { std.sys.Fs } fails { Error } {
+    if validate_merge_state(state.clone()) is .Some(err) {
+        fail err
+    }
+    let path = if lane_id == "main" {
+        Store.merge_path(store.clone())
+    } else {
+        ensure_dir(std.path.join(Store.bline_dir(store.clone()), "merge".clone()))?
+        Store.lane_merge_path(store.clone(), lane_id)
+    }
+    atomic_write_string(path, std.json.encode(state))?
+}
+
+pub fn Store.clear_merge_state_lane(store: Store, lane_id: str) needs { std.sys.Fs } fails { Error } {
+    let path = if lane_id == "main" {
+        Store.merge_path(store.clone())
+    } else {
+        Store.lane_merge_path(store.clone(), lane_id)
+    }
+    remove_if_exists(path)?
+}
+
 pub fn Store.load_lane(store: Store, lane_id: str) -> Option<bline.identity.LaneRecord> needs { std.sys.Fs } fails { Error } {
     if !bline.identity.valid_id_token(lane_id.clone()) {
         fail Error.InvalidArgument

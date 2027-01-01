@@ -856,10 +856,10 @@ priv fn h_sync_pull(store: bline.store.Store, args_json: str) -> str needs { std
 }
 priv fn h_sync_merge(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: SyncMergeArgs = decode_args<SyncMergeArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
+    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
     let dry = if args.dry_run is .Some(v) { v } else { true }
     let msg = opt_str(args.message)
-    let r = bline.engine.sync_merge(store, args.peer, args.checkpoint, dry, msg)?
+    let r = bline.engine.sync_merge_lane(store, args.peer, args.checkpoint, dry, msg, lane.clone())?
     let conflicts = Vec.new<ConflictPreviewJson>()
     for c in r.conflicts.clone() {
         conflicts.push(ConflictPreviewJson {
@@ -878,22 +878,22 @@ priv fn h_sync_merge(store: bline.store.Store, args_json: str) -> str needs { st
 }
 priv fn h_merge_take(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeTakeArgs = decode_args<MergeTakeArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
-    let r = bline.engine.merge_take(store, args.path, args.side)?
+    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let r = bline.engine.merge_take_lane(store, args.path, args.side, lane.clone())?
     let out = MergeTakeJson { lane: lane, path: r.path, side: r.side, deleted: r.deleted, bytes: r.bytes, remaining: r.remaining }
     return std.json.encode(out)
 }
 priv fn h_merge_commit(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeCommitArgs = decode_args<MergeCommitArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
-    let r = bline.engine.merge_commit(store, "agent:merge_commit".clone(), opt_str(args.message))?
+    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let r = bline.engine.merge_commit_lane(store, "agent:merge_commit".clone(), opt_str(args.message), lane.clone())?
     let out = MergeCommitJson { lane: lane, checkpoint: r.checkpoint, head: r.head, files: r.files }
     return std.json.encode(out)
 }
 priv fn h_merge_abort(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: MergeAbortArgs = decode_args<MergeAbortArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), lane_or_main(args.lane))?
-    let r = bline.engine.merge_abort(store)?
+    let lane = bline.engine.s_require_lane(store.clone(), lane_or_main(args.lane))?
+    let r = bline.engine.merge_abort_lane(store, lane.clone())?
     let out = MergeAbortJson {
         lane: lane,
         head: opt_str(r.head), pre_restore: opt_str(r.pre_restore),

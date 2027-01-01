@@ -529,3 +529,45 @@ test "s5 cache: scan cache is disposable and cannot hide changes" {
         assert s_has_object(store.clone(), mut_blob.clone())? == false
     }
 }
+
+@tag("native")
+test "s6 per-lane merge state: lane states are isolated from main" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-merge-lane-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "one\n".clone())?
+        let cp = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let _lane = bline.engine.lane_create(store.clone(), "lane_m".clone(), .Some(cp.id.clone()), .None)?
+        let main_state = bline.store.MergeState {
+            version: 1u64,
+            pre_merge_head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            target: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            base: "".clone(),
+            conflicts: Vec.new<bline.store.MergeConflictRecord>(),
+        }
+        let lane_state = bline.store.MergeState {
+            version: 1u64,
+            pre_merge_head: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".clone(),
+            target: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".clone(),
+            base: "".clone(),
+            conflicts: Vec.new<bline.store.MergeConflictRecord>(),
+        }
+        bline.store.Store.save_merge_state_lane(store.clone(), "main".clone(), main_state.clone())?
+        bline.store.Store.save_merge_state_lane(store.clone(), "lane_m".clone(), lane_state.clone())?
+        assert merge_pending_lane(store.clone(), "main".clone())?
+        assert merge_pending_lane(store.clone(), "lane_m".clone())?
+        let ml = bline.store.Store.load_merge_state_lane(store.clone(), "main".clone())?
+        let ll = bline.store.Store.load_merge_state_lane(store.clone(), "lane_m".clone())?
+        assert ml == .Some(main_state.clone())
+        assert ll == .Some(lane_state.clone())
+        bline.store.Store.clear_merge_state_lane(store.clone(), "lane_m".clone())?
+        assert !merge_pending_lane(store.clone(), "lane_m".clone())?
+        assert merge_pending_lane(store.clone(), "main".clone())?
+        let r1 = try { let _r = merge_commit_lane(store.clone(), "agent:test".clone(), "m".clone(), "lane_m".clone())?; true }
+        match r1 { .Ok(_) => assert false, .Err(e) => assert error_code(e) == "NoPendingMerge" }
+        let r2 = try { let _r = merge_abort_lane(store.clone(), "lane_m".clone())?; true }
+        match r2 { .Ok(_) => assert false, .Err(e) => assert error_code(e) == "NoPendingMerge" }
+    }
+}

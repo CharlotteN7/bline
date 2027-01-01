@@ -650,7 +650,7 @@ pub fn rewind_lane(
     lane_id: str,
 ) -> RewindResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let lane = s_require_lane(store.clone(), lane_id)?
-    if merge_pending(store.clone())? {
+    if merge_pending_lane(store.clone(), lane.clone())? {
         fail Error.MergeInProgress
     }
     if !dry_run && !confirm {
@@ -699,7 +699,7 @@ pub fn rewind_lane(
     defer bline.store.Store.release_lock(lock)
     let lane_lock = s_acquire_ref_lock(store.clone(), lane.clone())?
     defer bline.store.Store.release_lock(lane_lock)
-    if merge_pending(store.clone())? {
+    if merge_pending_lane(store.clone(), lane.clone())? {
         fail Error.MergeInProgress
     }
     let live = scan_workspace(store.clone(), true)?

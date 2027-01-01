@@ -170,10 +170,12 @@ priv fn mf_conflict_kind(cf: Option<bline.snapshot.MergeConflict>) -> str {
     return "conflict".clone()
 }
 
-priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn mf_preflight_writes_lane(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>, lane_id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
+    let local_key = s_load_identity(store.clone())?.public.key_id.clone()
     for w in writes {
         validate_rel(w.path.clone())?
-        let _claims_w = claim_preflight_for_path(store.clone(), w.path.clone())?
+        let _claims_w = claim_preflight(store.clone(), lane.clone(), w.path.clone(), local_key.clone())?
         preflight_path(store.clone(), w.path.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), w.path.clone()))
         if st_opt is .Some(st) {
@@ -184,7 +186,7 @@ priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, dele
     }
     for p in deletes {
         validate_rel(p.clone())?
-        let _claims_d = claim_preflight_for_path(store.clone(), p.clone())?
+        let _claims_d = claim_preflight(store.clone(), lane.clone(), p.clone(), local_key.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), p.clone()))
         if st_opt is .Some(st) {
             if st.kind != .File {
@@ -192,6 +194,10 @@ priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, dele
             }
         }
     }
+}
+
+priv fn mf_preflight_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return mf_preflight_writes_lane(store, writes, deletes, "main".clone())?
 }
 
 priv fn mf_apply_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes: Vec<str>) needs { std.sys.Fs } fails { Error } {
@@ -212,19 +218,21 @@ priv fn mf_apply_writes(store: bline.store.Store, writes: Vec<WriteOp>, deletes:
 // sync_merge
 // ---------------------------------------------------------------------------
 
-pub fn sync_merge(
+pub fn sync_merge_lane(
     store: bline.store.Store,
     peer: Option<str>,
     checkpoint: Option<str>,
     dry_run: bool,
     message: str,
+    lane_id: str,
 ) -> MergeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
     if (peer is .None && checkpoint is .None) || (peer is .Some(p) && checkpoint is .Some(c)) {
         let _ = peer
         let _ = checkpoint
         fail Error.InvalidArguments
     }
-    if merge_pending(store.clone())? {
+    if merge_pending_lane(store.clone(), lane.clone())? {
         fail Error.MergeInProgress
     }
     let mut_target = ""
@@ -270,7 +278,7 @@ pub fn sync_merge(
     let target_id = mut_target
     let target_sc = require_trusted_checkpoint(store.clone(), target_id.clone())?
     let target_manifest = s_read_manifest(store.clone(), target_sc.payload.manifest.clone())?
-    let head_opt = s_load_head(store.clone())?
+    let head_opt = s_load_head_lane(store.clone(), lane.clone())?
     let refs = mf_refs(store.clone())?
     let live = scan_workspace(store.clone(), true)?
     let ours_manifest = live.manifest.clone()
@@ -318,17 +326,17 @@ pub fn sync_merge(
             }
             let lock = s_acquire_lock(store.clone())?
             defer bline.store.Store.release_lock(lock)
-            if merge_pending(store.clone())? {
+            if merge_pending_lane(store.clone(), lane.clone())? {
                 fail Error.MergeInProgress
             }
             let head_manifest = read_checkpoint_manifest(store.clone(), h.clone())?
             let mut_auto: Option<str> = .None
             if !mf_manifest_eq(ours_manifest.clone(), head_manifest) {
-                let ai = create_checkpoint_locked(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+                let ai = create_checkpoint_locked_lane(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync, lane.clone())?
                 mut_auto = .Some(ai.id)
             }
             let _sum = apply_manifest_to_workspace(store.clone(), ours_manifest, target_manifest)?
-            s_set_head(store.clone(), target_id.clone())?
+            s_set_head_lane(store.clone(), lane.clone(), target_id.clone())?
             return MergeResult {
                 status: "fast_forward".clone(),
                 dry_run: false,
@@ -368,16 +376,16 @@ pub fn sync_merge(
         }
         let lock = s_acquire_lock(store.clone())?
         defer bline.store.Store.release_lock(lock)
-        if merge_pending(store.clone())? {
+        if merge_pending_lane(store.clone(), lane.clone())? {
             fail Error.MergeInProgress
         }
         let mut_auto: Option<str> = .None
         if ours_manifest.entries.len() > 0u64 {
-            let ai = create_checkpoint_locked(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+            let ai = create_checkpoint_locked_lane(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync, lane.clone())?
             mut_auto = .Some(ai.id)
         }
         let _sum = apply_manifest_to_workspace(store.clone(), ours_manifest, target_manifest)?
-        s_set_head(store.clone(), target_id.clone())?
+        s_set_head_lane(store.clone(), lane.clone(), target_id.clone())?
         return MergeResult {
             status: "fast_forward".clone(),
             dry_run: false,
@@ -450,16 +458,16 @@ pub fn sync_merge(
     // Execute merge.
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
-    if merge_pending(store.clone())? {
+    if merge_pending_lane(store.clone(), lane.clone())? {
         fail Error.MergeInProgress
     }
-    let head_before = s_load_head(store.clone())?
+    let head_before = s_load_head_lane(store.clone(), lane.clone())?
     let .Some(h_before) = head_before else { fail Error.CorruptStore }
     let mut_auto: Option<str> = .None
     let mut_pre_merge = h_before.clone()
     let head_manifest_before = read_checkpoint_manifest(store.clone(), h_before.clone())?
     if !mf_manifest_eq(ours_manifest.clone(), head_manifest_before) {
-        let ai = create_checkpoint_locked(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+        let ai = create_checkpoint_locked_lane(store.clone(), "agent:sync_merge".clone(), "auto before merge".clone(), bline.snapshot.CheckpointKind.AutoSync, lane.clone())?
         mut_auto = .Some(ai.id.clone())
         mut_pre_merge = ai.id.clone()
     }
@@ -623,7 +631,7 @@ pub fn sync_merge(
     if mut_vault_changed {
         s_save_vault(store.clone(), mut_vault.clone())?
     }
-    mf_preflight_writes(store.clone(), mut_writes.clone(), mut_deletes.clone())?
+    mf_preflight_writes_lane(store.clone(), mut_writes.clone(), mut_deletes.clone(), lane.clone())?
 
     if mut_conflicts.len() == 0u64 {
         let final_manifest = bline.snapshot.make_manifest(mut_entries)
@@ -632,7 +640,7 @@ pub fn sync_merge(
         let message_use = if message.len() == 0u64 { "merge".clone() } else { message.clone() }
         verify_actor_message(config.limits.clone(), "agent:sync_merge".clone(), message_use.clone())?
         let identity = s_load_identity(store.clone())?
-        let sc = commit_checkpoint_record(
+        let sc = commit_checkpoint_record_lane(
             store.clone(),
             identity,
             "agent:sync_merge".clone(),
@@ -641,6 +649,7 @@ pub fn sync_merge(
             [pre_merge_head.clone(), target_id.clone()],
             final_manifest.clone(),
             clock_now_ms(),
+            lane.clone(),
         )?
         let id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
         if id_opt.len() == 0u64 {
@@ -673,7 +682,7 @@ pub fn sync_merge(
         base: mut_base_id.clone(),
         conflicts: mut_conflicts,
     }
-    s_save_merge_state(store.clone(), state)?
+    s_save_merge_state_lane(store.clone(), lane.clone(), state)?
     return MergeResult {
         status: "conflict".clone(),
         dry_run: false,
@@ -696,14 +705,15 @@ pub fn sync_merge(
 // merge_take / merge_commit / merge_abort
 // ---------------------------------------------------------------------------
 
-pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn merge_take_lane(store: bline.store.Store, path: str, side: str, lane_id: str) -> MergeTakeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
     if side != "ours" && side != "theirs" {
         fail Error.InvalidArguments
     }
     validate_rel(path.clone())?
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
-    let state_opt = s_load_merge_state(store.clone())?
+    let state_opt = s_load_merge_state_lane(store.clone(), lane.clone())?
     let .Some(state) = state_opt else { fail Error.NoPendingMerge }
     let mut_ci = 0u64
     let mut_found = false
@@ -727,7 +737,7 @@ pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeRe
         mut_blob = rec.theirs_blob.clone()
         mut_exec = rec.theirs_executable
     }
-    let _claims = claim_preflight_for_path(store.clone(), path.clone())?
+    let _claims = claim_preflight(store.clone(), lane.clone(), path.clone(), s_load_identity(store.clone())?.public.key_id.clone())?
     let abs = ws_path(store.clone(), path.clone())
     let mut_deleted = false
     let mut_bytes = 0u64
@@ -751,7 +761,7 @@ pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeRe
     let rec_next = next.conflicts[mut_ci].clone()
     rec_next.resolved = true
     next.conflicts[mut_ci] = rec_next
-    s_save_merge_state(store.clone(), next.clone())?
+    s_save_merge_state_lane(store.clone(), lane.clone(), next.clone())?
     let mut_remaining = 0u64
     for c in next.conflicts {
         if !c.resolved {
@@ -767,19 +777,20 @@ pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeRe
     }
 }
 
-pub fn merge_commit(store: bline.store.Store, actor: str, message: str) -> MergeCommitResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn merge_commit_lane(store: bline.store.Store, actor: str, message: str, lane_id: str) -> MergeCommitResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
-    let state_opt = s_load_merge_state(store.clone())?
+    let state_opt = s_load_merge_state_lane(store.clone(), lane.clone())?
     let .Some(state) = state_opt else { fail Error.NoPendingMerge }
-    let head_opt = s_load_head(store.clone())?
+    let head_opt = s_load_head_lane(store.clone(), lane.clone())?
     let .Some(head_id) = head_opt else { fail Error.CorruptStore }
     let config = s_load_config(store.clone())?
     let msg = if message.len() == 0u64 { "merge".clone() } else { message.clone() }
     verify_actor_message(config.limits.clone(), actor.clone(), msg.clone())?
     let live = scan_workspace(store.clone(), true)?
     let identity = s_load_identity(store.clone())?
-    let sc = commit_checkpoint_record(
+    let sc = commit_checkpoint_record_lane(
         store.clone(),
         identity,
         actor,
@@ -788,12 +799,13 @@ pub fn merge_commit(store: bline.store.Store, actor: str, message: str) -> Merge
         [head_id, state.target.clone()],
         live.manifest.clone(),
         clock_now_ms(),
+        lane.clone(),
     )?
     let id_opt = bline.snapshot.checkpoint_id(sc.payload.clone()) ?? ""
     if id_opt.len() == 0u64 {
         fail Error.CorruptStore
     }
-    s_clear_merge_state(store.clone())?
+    s_clear_merge_state_lane(store.clone(), lane.clone())?
     return MergeCommitResult {
         checkpoint: id_opt.clone(),
         head: id_opt,
@@ -801,10 +813,11 @@ pub fn merge_commit(store: bline.store.Store, actor: str, message: str) -> Merge
     }
 }
 
-pub fn merge_abort(store: bline.store.Store) -> MergeAbortResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn merge_abort_lane(store: bline.store.Store, lane_id: str) -> MergeAbortResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
     let lock = s_acquire_lock(store.clone())?
     let st_res = try {
-        let st = s_load_merge_state(store.clone())?
+        let st = s_load_merge_state_lane(store.clone(), lane.clone())?
         st
     }
     let state_opt = match st_res {
@@ -819,7 +832,7 @@ pub fn merge_abort(store: bline.store.Store) -> MergeAbortResult needs { std.sys
         fail Error.NoPendingMerge
     }
     let clear_res = try {
-        let _u = s_clear_merge_state(store.clone())?
+        let _u = s_clear_merge_state_lane(store.clone(), lane.clone())?
         true
     }
     match clear_res {
@@ -832,7 +845,7 @@ pub fn merge_abort(store: bline.store.Store) -> MergeAbortResult needs { std.sys
     bline.store.Store.release_lock(lock)
     let pre = state.pre_merge_head.clone()
     let rw_res = try {
-        let r = rewind(store.clone(), pre.clone(), false, true)?
+        let r = rewind_lane(store.clone(), pre.clone(), false, true, lane.clone())?
         r.clone()
     }
     let rw = match rw_res {
@@ -855,4 +868,20 @@ pub fn merge_abort(store: bline.store.Store) -> MergeAbortResult needs { std.sys
         rewind: rw.rewind,
         already_restored: false,
     }
+}
+
+pub fn sync_merge(store: bline.store.Store, peer: Option<str>, checkpoint: Option<str>, dry_run: bool, message: str) -> MergeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return sync_merge_lane(store, peer, checkpoint, dry_run, message, "main".clone())?
+}
+
+pub fn merge_take(store: bline.store.Store, path: str, side: str) -> MergeTakeResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return merge_take_lane(store, path, side, "main".clone())?
+}
+
+pub fn merge_commit(store: bline.store.Store, actor: str, message: str) -> MergeCommitResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return merge_commit_lane(store, actor, message, "main".clone())?
+}
+
+pub fn merge_abort(store: bline.store.Store) -> MergeAbortResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return merge_abort_lane(store, "main".clone())?
 }

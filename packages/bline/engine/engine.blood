@@ -511,6 +511,36 @@ pub fn s_clear_merge_state(store: bline.store.Store) needs { std.sys.Fs } fails 
     }
 }
 
+pub fn s_load_merge_state_lane(store: bline.store.Store, lane_id: str) -> Option<bline.store.MergeState> needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.load_merge_state_lane(store, lane_id)?
+    }
+    return match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_save_merge_state_lane(store: bline.store.Store, lane_id: str, state: bline.store.MergeState) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.save_merge_state_lane(store, lane_id, state)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
+pub fn s_clear_merge_state_lane(store: bline.store.Store, lane_id: str) needs { std.sys.Fs } fails { Error } {
+    let res = try {
+        bline.store.Store.clear_merge_state_lane(store, lane_id)?
+    }
+    return match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_store_error(e),
+    }
+}
+
 pub fn s_save_scan_cache_text(store: bline.store.Store, text: str) needs { std.sys.Fs } fails { Error } {
     let res = try {
         bline.store.Store.save_scan_cache_text(store, text)?
@@ -1204,6 +1234,15 @@ pub fn merge_pending(store: bline.store.Store) -> bool needs { std.sys.Fs } fail
     return false
 }
 
+pub fn merge_pending_lane(store: bline.store.Store, lane_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = s_load_merge_state_lane(store, lane_id)?
+    if st is .Some(pending) {
+        let _pending = pending
+        return true
+    }
+    return false
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint creation
 // ---------------------------------------------------------------------------
@@ -1411,7 +1450,7 @@ pub fn checkpoint_lane(store: bline.store.Store, actor: str, message: str, lane_
             fail Error.LaneNotFound
         }
     }
-    if merge_pending(store.clone())? {
+    if merge_pending_lane(store.clone(), lane_id.clone())? {
         fail Error.MergeInProgress
     }
     let lock = s_acquire_ref_lock(store.clone(), lane_id.clone())?
@@ -1776,7 +1815,7 @@ pub fn status_lane(store: bline.store.Store, lane_id: str) -> StatusResult needs
         deleted.push(e.path.clone())
     }
     let clean = added.len() == 0u64 && modified.len() == 0u64 && deleted.len() == 0u64
-    let pending = merge_pending(store)?
+    let pending = merge_pending_lane(store.clone(), lane_id.clone())?
     return StatusResult {
         head: head,
         clean: clean,
