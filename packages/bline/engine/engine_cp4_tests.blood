@@ -1,5 +1,25 @@
 namespace bline.engine;
 
+priv fn git_cli(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.cwd = cwd.clone()
+    return std.sys.Process.run_status(cmd)?
+}
+
+priv fn git_ok(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let res = try {
+        let out = git_cli(cwd, args)?
+        out.clone()
+    }
+    return match res {
+        .Ok(out) => out.status == (std.sys.Exit.Code { code: 0u8 }),
+        .Err(_e) => false,
+    }
+}
+
 priv fn t_write(root: str, rel: str, body: str) needs { std.sys.Fs } fails { Error } {
     let abs = std.path.join(root.clone(), rel.clone())
     let bytes = std.bytes.of_str(body.clone())
@@ -335,5 +355,49 @@ test "cp4 engine: non-durable object write round-trips and rejects a bad id" {
             .Ok(_) => assert false,
             .Err(e) => assert error_code(e) == "InvalidArguments",
         }
+    }
+}
+
+
+@tag("native")
+test "cp4 engine: import_git adopts a real git CLI repository with sample fixture" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-cp4-realgit-")?
+        defer td.close_quiet()
+        let root = td.path().clone()
+        let hello = std.sys.Fs.read_text("examples/sample-git-project/hello.txt")?
+        let notes = std.sys.Fs.read_text("examples/sample-git-project/notes.txt")?
+        t_write(root.clone(), "hello.txt".clone(), hello.clone())?
+        t_write(root.clone(), "notes.txt".clone(), notes.clone())?
+        assert git_ok(root.clone(), ["init".clone(), "-q".clone()])
+        assert git_ok(root.clone(), ["add".clone(), "-A".clone()])
+        assert git_ok(root.clone(), ["-c".clone(), "user.name=Test".clone(), "-c".clone(), "user.email=test@example.com".clone(), "commit".clone(), "-q".clone(), "-m".clone(), "initial".clone()])
+        let head_path = std.path.join(root.clone(), ".git/HEAD".clone())
+        let head_before = std.sys.Fs.read_text(head_path.clone())?
+        t_write(root.clone(), "hello.txt".clone(), "hello dirty\n".clone())?
+        t_write(root.clone(), "extra.txt".clone(), "untracked\n".clone())?
+        t_write(root.clone(), ".gitignore".clone(), "ignored.log\n".clone())?
+        t_write(root.clone(), "ignored.log".clone(), "secret ignored\n".clone())?
+
+        let imp = import_git(root.clone(), "".clone())?
+        assert imp.metadata_found
+        assert imp.files == 4u64
+        assert imp.message.contains("git import: ".clone())
+        let store = bline.store.Store { workspace: root.clone() }
+        let st = status(store.clone())?
+        assert st.clean
+        assert st.head == .Some(imp.checkpoint_id.clone())
+        let head_after = std.sys.Fs.read_text(head_path.clone())?
+        assert head_after == head_before
+        assert t_read(root.clone(), "ignored.log".clone())? == "secret ignored\n"
+
+        t_write(root.clone(), "hello.txt".clone(), "changed after import\n".clone())?
+        let _cp = checkpoint(store.clone(), "agent:test".clone(), "after import".clone())?
+        let rw = rewind(store.clone(), imp.checkpoint_id.clone(), false, true)?
+        assert rw.executed
+        assert t_read(root.clone(), "hello.txt".clone())? == "hello dirty\n"
+        assert t_read(root.clone(), "ignored.log".clone())? == "secret ignored\n"
+        let head_after_rewind = std.sys.Fs.read_text(head_path.clone())?
+        assert head_after_rewind == head_before
     }
 }
