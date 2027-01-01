@@ -57,7 +57,7 @@ Operator commands are separate and intentional: `init`, `import-git`,
 `identity`, `trust`, `remote`, `mcp`, `lane` (`create`/`remove`/`list`),
 `agents` (`add`/`revoke`/`list`), `claim` (`acquire`/`renew`/`release`/`list`),
 `gc` (`--apply`; dry-run default), `events` (`list --lane LANE [--since SEQ]`),
-and `worktree` (`create`/`remove`/`list`). `init --key-file PATH` enables
+and `worktree` (`create`/`remove`/`list`/`hook-create`/`hook-remove`). `init --key-file PATH` enables
 opt-in at-rest encryption by writing a root `store.key` pointer (0600) to an
 external 64-hex key file and encrypting `.bline` data files with
 ChaCha20-Poly1305 (deterministic nonce; content equality leaks, and Blood

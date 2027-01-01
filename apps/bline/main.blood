@@ -601,6 +601,99 @@ pub fn cmd_worktree(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.
             .Err(_e) => return fail_msg("bline: worktree remove failed"),
         }
     }
+    if sub == "hook-create" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let lane_id = args[2u64].clone()
+        let path_opt = flag_value(args.clone(), "--path".clone())
+        let masked = flag_present(args, "--masked".clone())
+        let lane_opt_res = try {
+            let r = bline.engine.s_load_lane(store.clone(), lane_id.clone())?
+            r.clone()
+        }
+        let lane_opt = match lane_opt_res {
+            .Ok(r) => r,
+            .Err(_e) => return fail_msg("bline: worktree hook-create failed"),
+        }
+        if lane_opt is .None {
+            let made = try {
+                let r = bline.engine.lane_create(store.clone(), lane_id.clone(), .None, .None)?
+                r.clone()
+            }
+            match made {
+                .Ok(_) => (),
+                .Err(_e) => return fail_msg("bline: worktree hook-create failed"),
+            }
+        }
+        let current_res = try {
+            let r = bline.engine.s_load_lane(store.clone(), lane_id.clone())?
+            r.clone()
+        }
+        let current = match current_res {
+            .Ok(r) => r,
+            .Err(_e) => return fail_msg("bline: worktree hook-create failed"),
+        }
+        let existing_path_opt: Option<str> = match current {
+            .Some(lane) => lane.worktree.clone(),
+            .None => .None,
+        }
+        if existing_path_opt is .Some(existing_path) {
+            write_stdout(existing_path.clone())
+            return 0
+        }
+        let created = try {
+            let r = if masked {
+                bline.engine.worktree_create_masked(store.clone(), lane_id.clone(), path_opt.clone())?
+            } else {
+                bline.engine.worktree_create(store.clone(), lane_id.clone(), path_opt.clone())?
+            }
+            r.clone()
+        }
+        match created {
+            .Ok(lane) => {
+                let path_out = match lane.worktree {
+                    .Some(p) => p.clone(),
+                    .None => "".clone(),
+                }
+                write_stdout(path_out)
+                return 0
+            },
+            .Err(_e) => return fail_msg("bline: worktree hook-create failed"),
+        }
+    }
+    if sub == "hook-remove" {
+        if args.len() < 3u64 {
+            return usage_fail()
+        }
+        let lane_id = args[2u64].clone()
+        let lane_opt_res = try {
+            let r = bline.engine.s_load_lane(store.clone(), lane_id.clone())?
+            r.clone()
+        }
+        let lane_opt = match lane_opt_res {
+            .Ok(r) => r,
+            .Err(_e) => return fail_msg("bline: worktree hook-remove failed"),
+        }
+        if lane_opt is .None {
+            return 0
+        }
+        let has_wt = match lane_opt {
+            .Some(lane) => lane.worktree is .Some,
+            .None => false,
+        }
+        if !has_wt {
+            return 0
+        }
+        let removed = try {
+            let r = bline.engine.worktree_remove(store.clone(), lane_id.clone())?
+            r.clone()
+        }
+        match removed {
+            .Ok(_) => return 0,
+            .Err(_e) => return fail_msg("bline: worktree hook-remove failed"),
+        }
+    }
     if sub == "list" {
         let res = try {
             let r = bline.engine.worktree_list(store)?
