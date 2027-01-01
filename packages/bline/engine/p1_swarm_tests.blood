@@ -602,3 +602,29 @@ test "s6 native worktree: pointer resolves store and implied lane mismatch fails
         assert st.clean
     }
 }
+
+@tag("native")
+test "s6 worktree: dirty checkout blocks remove and prune" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-s6-wtd-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        p1_write(root.clone(), "a.txt".clone(), "one\n".clone())?
+        let cp = checkpoint(store.clone(), "agent:test".clone(), "base".clone())?
+        let _lane = lane_create(store.clone(), "lane_dirty".clone(), .Some(cp.id.clone()), .None)?
+        let out_td = std.r#test.TempDir.with_prefix("bline-s6-wtdo-")?
+        defer out_td.close_quiet()
+        let wt_path = std.path.join(out_td.path().clone(), "checkout".clone())
+        let _wt = worktree_create(store.clone(), "lane_dirty".clone(), .Some(wt_path.clone()))?
+        atomic_write_mode(std.path.join(wt_path.clone(), "dirty.txt".clone()), std.bytes.of_str("dirty\n".clone()), 420u32)?
+        let r1 = try { let _x = lane_remove(store.clone(), "lane_dirty".clone(), true)?; true }
+        match r1 { .Ok(_) => assert false, .Err(e) => assert error_code(e) == "LaneNotEmpty" }
+        let r2 = try { let _x = worktree_remove(store.clone(), "lane_dirty".clone())?; true }
+        match r2 { .Ok(_) => assert false, .Err(e) => assert error_code(e) == "LaneNotEmpty" }
+        std.sys.Fs.remove(std.path.join(wt_path.clone(), "dirty.txt".clone()))?
+        let cleared = worktree_remove(store.clone(), "lane_dirty".clone())?
+        assert cleared.worktree is .None
+        assert !fs_exists(wt_path.clone())?
+    }
+}
