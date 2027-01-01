@@ -139,8 +139,12 @@ published for it. Release archives include `README.md`, both licenses, and
 - Per-lane checkpoints and claims are available through the engine/operator
   CLI (`lane`, `agents`, `claim`) and through the closed agent tools' optional
   `lane` field (default `main`). Claims are enforced on lane-scoped safe
-  writes/deletes; per-lane merge state is not implemented yet (`sync_*` and
-  `merge_*` accept only `main`), the separate-UID Unix socket proxy primitive is implemented (`proxy serve`/`proxy call`, 0600 socket), but bline does not drop UIDs or enforce a container sandbox itself; masked worktrees are read/review conveniences, and `.bline` permissions remain 0700/0600.
+  writes/deletes; per-lane merge state is implemented for `sync_merge` and
+  `merge_*`, while `sync_push` and `sync_pull` currently support the `main`
+  lane only. The separate-UID Unix socket proxy primitive is implemented
+  (`proxy serve`/`proxy call`, 0600 socket), but bline does not drop UIDs or
+  enforce a container sandbox itself; masked worktrees are read/review
+  conveniences, and `.bline` permissions remain 0700/0600.
 - Syncing grants trusted recipients access to all tracked workspace content;
   the vault, keys, trust anchors, and config are never synced.
 - The MVP remote is a file-backed shared-directory hub, not a network
@@ -148,7 +152,7 @@ published for it. Release archives include `README.md`, both licenses, and
   deferred. The `worktree` command is implemented as a lane checkout backend
   (native-worktree roots resolve the shared `.bline` pointer and imply their lane; a mismatched explicit lane fails `LaneMismatch`).
   Masked worktrees are token-only read/review conveniences, not a security
-  boundary; a separate-UID socket proxy is not implemented yet.
+  boundary.
   Operator-only `gc` is implemented with a
   dry-run default and `--apply` to prune unreachable checkpoints/objects and
   expired claim tombstones while retaining all lane heads and peer tips.

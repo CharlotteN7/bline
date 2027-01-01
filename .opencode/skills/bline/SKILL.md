@@ -21,11 +21,11 @@ Bline exposes one closed set of agent tools over MCP stdio (`bline mcp --root DI
 
 `safe_read_file` (path), `safe_write_file` (path, content, optional lane default main), `safe_delete_file` (path, optional lane default main), `mask_text` (text, optional terms), `scan_path` (optional path), `checkpoint` (optional message, optional lane default main), `status` (optional lane default main), `diff` (optional checkpoint, optional lane default main), `log` (optional limit, optional lane default main), `rewind` (checkpoint, dry_run default true, confirm default false, optional lane default main), `sync_push` (remote, optional lane default main), `sync_pull` (remote, dry_run default false, optional lane default main), `sync_merge` (exactly one of peer/checkpoint, dry_run default true, optional message, optional lane default main), `merge_take` (path, side, optional lane default main), `merge_commit` (optional message, optional lane default main), `merge_abort` (optional lane default main).
 
-Head-scoped tools accept an optional `lane` field defaulting to `main`; responses echo the resolved `lane`. `safe_read_file`, `mask_text`, and `scan_path` do not accept `lane`. `sync_push` and `sync_pull` currently support the `main` lane only; `sync_merge` and `merge_*` accept lanes.
+Head-scoped tools accept an optional `lane` field defaulting to `main`; responses echo the resolved `lane`. `safe_read_file`, `mask_text`, and `scan_path` do not accept `lane`. `sync_push` and `sync_pull` currently support the `main` lane only; `sync_merge` and `merge_*` accept lanes. Pending merge state is per-lane. In a native worktree, the lane is implied by the shared `.bline` pointer; an explicit mismatched lane fails `LaneMismatch`.
 
 ## Safety
 
 - There is no raw-secret restore tool; raw values never cross the tool boundary.
-- Operator commands (init, import-git, identity, trust, remote) are not agent tools.
+- Operator/provisioning commands (`init`, `import-git`, `identity`, `trust`, `remote`, `lane`, `agents`, `claim`, `events`, `gc`, `worktree`, `proxy`) are not agent tools.
 - Never read `.bline`, `.git`, or keys directly. Never put real secrets in fixtures.
-- Errors are structured `{code, message, retryable, hint}`; follow `hint` and do not echo sensitive request content.
+- Lane and claim errors are structured `{code, message, retryable, hint}`: retry `LaneBusy`, `ClaimConflict`, and `ClaimExpired`; check lane existence/key/actor authorization for `LaneNotFound`, `LaneMismatch`, `KeyNotAuthorized`, `RevokedActor`; resolve lane conflicts before `merge_commit`/`merge_abort`. Follow `hint` and do not echo sensitive request content.
