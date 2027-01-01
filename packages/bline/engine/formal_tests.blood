@@ -220,3 +220,173 @@ test "cp4 model: rewind safety mutants are caught" {
         verify.breaks("trust_stale_cache", r7.verdict, .{}),
     ])
 }
+
+// ---------------------------------------------------------------------------
+// Lane authorization model (fail-closed lane/key/agent/actor checks)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum LaneAuthBug {
+    None,
+    SkipLaneAuth,
+    SkipAgentGrant,
+    SkipActorBinding,
+    AllowRevoked,
+}
+
+@derive(Copy, Eq, Show)
+priv struct LaneAuthModel {
+    bug: LaneAuthBug,
+}
+
+@derive(std.Eq, std.Hash)
+priv struct LaneAuthState {
+    checked: bool,
+    bits: u8,
+    allowed: bool,
+    expected: bool,
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum LaneAuthAct {
+    Check { bits: u8 },
+}
+
+priv fn lane_auth_expected(bits: u8) -> bool {
+    let non_main = (bits & 1u8) != 0u8
+    if !non_main {
+        return true
+    }
+    let key_auth = (bits & 2u8) != 0u8
+    if !key_auth {
+        return false
+    }
+    let has_agent = (bits & 4u8) != 0u8
+    if !has_agent {
+        return true
+    }
+    let agent_exists = (bits & 8u8) != 0u8
+    let agent_granted = (bits & 16u8) != 0u8
+    let agent_active = (bits & 32u8) != 0u8
+    let actor_matches = (bits & 64u8) != 0u8
+    return agent_exists && agent_granted && agent_active && actor_matches
+}
+
+priv fn lane_auth_mutant_allowed(bits: u8, bug: LaneAuthBug) -> bool {
+    let non_main = (bits & 1u8) != 0u8
+    if !non_main {
+        return true
+    }
+    if bug != LaneAuthBug.SkipLaneAuth {
+        let key_auth = (bits & 2u8) != 0u8
+        if !key_auth {
+            return false
+        }
+    }
+    let has_agent = (bits & 4u8) != 0u8
+    if !has_agent {
+        return true
+    }
+    let mut_agent_exists = (bits & 8u8) != 0u8
+    let mut_agent_granted = (bits & 16u8) != 0u8
+    let mut_agent_active = (bits & 32u8) != 0u8
+    let mut_actor_matches = (bits & 64u8) != 0u8
+    if bug == LaneAuthBug.SkipAgentGrant {
+        mut_agent_exists = true
+        mut_agent_granted = true
+    }
+    if bug == LaneAuthBug.SkipActorBinding {
+        mut_actor_matches = true
+    }
+    if bug == LaneAuthBug.AllowRevoked {
+        mut_agent_active = true
+    }
+    return mut_agent_exists && mut_agent_granted && mut_agent_active && mut_actor_matches
+}
+
+impl verify.Model<LaneAuthState, LaneAuthAct> for LaneAuthModel {
+    fn init(_m: Self, mut out: Vec<LaneAuthState>) {
+        out.push(LaneAuthState { checked: false, bits: 0u8, allowed: false, expected: true })
+    }
+
+    fn actions(_m: Self, state: LaneAuthState, mut out: Vec<LaneAuthAct>) {
+        if state.checked {
+            return
+        }
+        let i = 0u64
+        while i < 128u64 {
+            out.push(LaneAuthAct.Check { bits: i.to_u8() })
+            i += 1u64
+        }
+    }
+
+    fn step(m: Self, state: LaneAuthState, act: LaneAuthAct) -> Option<LaneAuthState> {
+        if state.checked {
+            return .None
+        }
+        match act {
+            .Check { bits } => {
+                let expected = lane_auth_expected(bits)
+                let allowed = lane_auth_mutant_allowed(bits, m.bug)
+                return .Some(LaneAuthState { checked: true, bits: bits, allowed: allowed, expected: expected })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: LaneAuthState, mut out: Vec<verify.FailureId>) {
+        if !s.checked {
+            return
+        }
+        if s.allowed != s.expected {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("decision_matches_fail_closed_policy".clone())))
+        }
+        let non_main = (s.bits & 1u8) != 0u8
+        let key_auth = (s.bits & 2u8) != 0u8
+        let has_agent = (s.bits & 4u8) != 0u8
+        let agent_exists = (s.bits & 8u8) != 0u8
+        let agent_granted = (s.bits & 16u8) != 0u8
+        let agent_active = (s.bits & 32u8) != 0u8
+        let actor_matches = (s.bits & 64u8) != 0u8
+        if s.allowed && non_main && !key_auth {
+            out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("unauthorized_key_rejected".clone())))
+        }
+        if s.allowed && non_main && has_agent {
+            if !agent_exists {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("agent_must_exist".clone())))
+            }
+            if !agent_granted {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("agent_grant_enforced".clone())))
+            }
+            if !agent_active {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("revoked_agent_rejected".clone())))
+            }
+            if !actor_matches {
+                out.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("actor_binding_enforced".clone())))
+            }
+        }
+    }
+}
+
+test "lane-auth model: lane, key, agent, and actor fail-closed invariants are exhaustive" {
+    let model = verify.spec<LaneAuthModel, LaneAuthState, LaneAuthAct>(LaneAuthModel { bug: LaneAuthBug.None })
+    let space = model.explore(.{ name: "bline_lane_auth_protocol", deadlock: false })
+    assert space.states_len() > 0u64
+    assert space.is_exhausted()
+}
+
+test "lane-auth model: skip-auth and actor mutants are caught" {
+    let m1 = verify.spec<LaneAuthModel, LaneAuthState, LaneAuthAct>(LaneAuthModel { bug: LaneAuthBug.SkipLaneAuth })
+    let r1 = m1.try_explore(.{ name: "bline_lane_auth_skip", deadlock: false })
+    let m2 = verify.spec<LaneAuthModel, LaneAuthState, LaneAuthAct>(LaneAuthModel { bug: LaneAuthBug.SkipAgentGrant })
+    let r2 = m2.try_explore(.{ name: "bline_lane_auth_grant", deadlock: false })
+    let m3 = verify.spec<LaneAuthModel, LaneAuthState, LaneAuthAct>(LaneAuthModel { bug: LaneAuthBug.SkipActorBinding })
+    let r3 = m3.try_explore(.{ name: "bline_lane_auth_actor", deadlock: false })
+    let m4 = verify.spec<LaneAuthModel, LaneAuthState, LaneAuthAct>(LaneAuthModel { bug: LaneAuthBug.AllowRevoked })
+    let r4 = m4.try_explore(.{ name: "bline_lane_auth_revoked", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("unauthorized_key_rejected", r1.verdict, .{}),
+        verify.breaks("agent_must_exist", r2.verdict, .{}),
+        verify.breaks("actor_binding_enforced", r3.verdict, .{}),
+        verify.breaks("revoked_agent_rejected", r4.verdict, .{}),
+    ])
+}
