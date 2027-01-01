@@ -74,7 +74,7 @@ writes a token-only checkout for read/review convenience (not a build/test
 sandbox or security boundary). The closed agent tool set remains the 16 tools listed above;
 head-scoped tools accept an optional `lane` field defaulting to `main` (responses
 echo the resolved lane), while `safe_read_file`, `mask_text`, and `scan_path`
-do not accept `lane`. `sync_push` and `sync_pull` currently support the `main` lane only; `sync_merge` and `merge_*` accept an optional `lane`.
+do not accept `lane`. All sync and merge tools accept an optional `lane` field defaulting to `main`.
 `import-git` is the only operator
 command that creates a baseline checkpoint: it adopts the live working tree
 of an existing Git project once, never imports Git history, leaves `.git/`

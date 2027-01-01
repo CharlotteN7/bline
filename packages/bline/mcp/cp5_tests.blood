@@ -206,9 +206,32 @@ test "s4 dispatch: lane field, lane scoping, and lane errors" {
 
         let push = dispatch(root.clone(), "sync_push".clone(), "{\"remote\":\"nowhere\",\"lane\":\"lane_s4\"}".clone())
         assert push.is_error
-        assert push.payload_json.contains("\"code\":\"InvalidArguments\"")
+        assert push.payload_json.contains("\"code\":\"RemoteNotFound\"")
         let ab = dispatch(root.clone(), "merge_abort".clone(), "{\"lane\":\"lane_s4\"}".clone())
         assert ab.is_error
         assert ab.payload_json.contains("\"code\":\"NoPendingMerge\"")
+    }
+}
+
+@tag("native")
+test "s6 lane sync dispatch: push and pull accept lanes and validate missing lane" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bline-sync-lane-")?
+        let root = td.path().clone()
+        defer td.close_quiet()
+        let store = bline.store.init_store(root.clone())?
+        let _ = store
+        let cp = dispatch(root.clone(), "checkpoint".clone(), "{}".clone())
+        assert !cp.is_error
+        let _lane = bline.engine.lane_create(bline.store.Store.open(root.clone()), "lane_sync".clone(), .None, .None)?
+        let push = dispatch(root.clone(), "sync_push".clone(), "{\"remote\":\"missing\",\"lane\":\"lane_sync\"}".clone())
+        assert push.is_error
+        assert push.payload_json.contains("\"code\":\"RemoteNotFound\"")
+        let pull = dispatch(root.clone(), "sync_pull".clone(), "{\"remote\":\"missing\",\"lane\":\"lane_sync\"}".clone())
+        assert pull.is_error
+        assert pull.payload_json.contains("\"code\":\"RemoteNotFound\"")
+        let missing = dispatch(root.clone(), "sync_push".clone(), "{\"remote\":\"missing\",\"lane\":\"no_such\"}".clone())
+        assert missing.is_error
+        assert missing.payload_json.contains("\"code\":\"LaneNotFound\"")
     }
 }

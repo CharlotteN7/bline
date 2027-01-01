@@ -1,5 +1,18 @@
 namespace bline.engine;
 
+pub fn lane_tip_ids(store: bline.store.Store, tips: Vec<str>, lane_id: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new<str>()
+    for t in tips {
+        let sc = s_read_checkpoint(store.clone(), t.clone())?
+        if sc.payload.lane == lane_id {
+            if !out.contains(t.clone()) {
+                out.push(t.clone())
+            }
+        }
+    }
+    return out
+}
+
 // ---------------------------------------------------------------------------
 // Result types
 // ---------------------------------------------------------------------------
@@ -267,16 +280,19 @@ priv fn find_checkpoint_by_id(cps: Vec<bline.snapshot.SignedCheckpoint>, id: str
 // Applying a target manifest to the live workspace (fast-forward / merge)
 // ---------------------------------------------------------------------------
 
-pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn preflight_apply_lane(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest, lane_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
+    let identity = s_load_identity(store.clone())?
+    let owner_key = identity.public.key_id.clone()
     let plan = bline.snapshot.diff_manifests(current, target)
     for e in plan.added.clone() {
         validate_rel(e.path.clone())?
-        let _claims = claim_preflight_for_path(store.clone(), e.path.clone())?
+        let _claims = claim_preflight(store.clone(), lane.clone(), e.path.clone(), owner_key.clone())?
         preflight_path(store.clone(), e.path.clone())?
     }
     for e in plan.modified.clone() {
         validate_rel(e.path.clone())?
-        let _claims = claim_preflight_for_path(store.clone(), e.path.clone())?
+        let _claims = claim_preflight(store.clone(), lane.clone(), e.path.clone(), owner_key.clone())?
         preflight_path(store.clone(), e.path.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), e.path.clone()))
         if st_opt is .Some(st) {
@@ -287,7 +303,7 @@ pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifes
     }
     for e in plan.deleted.clone() {
         validate_rel(e.path.clone())?
-        let _claims = claim_preflight_for_path(store.clone(), e.path.clone())?
+        let _claims = claim_preflight(store.clone(), lane.clone(), e.path.clone(), owner_key.clone())?
         let st_opt = fs_lstat_opt(ws_path(store.clone(), e.path.clone()))
         if st_opt is .Some(st) {
             if st.kind != .File {
@@ -297,12 +313,13 @@ pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifes
     }
 }
 
-pub fn apply_manifest_to_workspace(
+pub fn apply_manifest_to_workspace_lane(
     store: bline.store.Store,
     current: bline.snapshot.Manifest,
     target: bline.snapshot.Manifest,
+    lane_id: str,
 ) -> ApplySummary needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    preflight_apply(store.clone(), current.clone(), target.clone())?
+    preflight_apply_lane(store.clone(), current.clone(), target.clone(), lane_id)?
     let plan = bline.snapshot.diff_manifests(current, target)
     for e in plan.added.clone() {
         let bytes = s_read_object(store.clone(), e.blob.clone())?
@@ -334,13 +351,14 @@ pub fn apply_manifest_to_workspace(
 // Push
 // ---------------------------------------------------------------------------
 
-pub fn sync_push(store: bline.store.Store, remote_name: str, actor: str) -> SyncPushResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    if merge_pending(store.clone())? {
+pub fn sync_push_lane(store: bline.store.Store, remote_name: str, actor: str, lane_id: str) -> SyncPushResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
+    if merge_pending_lane(store.clone(), lane.clone())? {
         fail Error.MergeInProgress
     }
     let lock = s_acquire_lock(store.clone())?
     defer bline.store.Store.release_lock(lock)
-    if merge_pending(store.clone())? {
+    if merge_pending_lane(store.clone(), lane.clone())? {
         fail Error.MergeInProgress
     }
     let remote_opt = s_find_remote(store.clone(), remote_name.clone())?
@@ -369,7 +387,7 @@ pub fn sync_push(store: bline.store.Store, remote_name: str, actor: str) -> Sync
     let config = s_load_config(store.clone())?
     let sl = sync_limits_for(config.clone())
     let identity = s_load_identity(store.clone())?
-    let head_opt = s_load_head(store.clone())?
+    let head_opt = s_load_head_lane(store.clone(), lane.clone())?
     let live = scan_workspace(store.clone(), true)?
     let mut_head = ""
     let mut_auto: Option<str> = .None
@@ -382,7 +400,7 @@ pub fn sync_push(store: bline.store.Store, remote_name: str, actor: str) -> Sync
         }
     }
     if mut_need_checkpoint {
-        let info = create_checkpoint_locked(store.clone(), actor.clone(), "sync push".clone(), bline.snapshot.CheckpointKind.AutoSync)?
+        let info = create_checkpoint_locked_lane(store.clone(), actor.clone(), "sync push".clone(), bline.snapshot.CheckpointKind.AutoSync, lane.clone())?
         mut_head = info.id
         mut_auto = .Some(mut_head.clone())
     }
@@ -529,13 +547,14 @@ pub fn sync_push(store: bline.store.Store, remote_name: str, actor: str) -> Sync
 // Pull
 // ---------------------------------------------------------------------------
 
-pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> SyncPullResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn sync_pull_lane(store: bline.store.Store, remote_name: str, dry_run: bool, lane_id: str) -> SyncPullResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let lane = s_require_lane(store.clone(), lane_id)?
     let remote_opt = s_find_remote(store.clone(), remote_name.clone())?
     let .Some(remote) = remote_opt else { fail Error.RemoteNotFound }
     if remote.kind != "dir" || remote.path.len() == 0u64 || remote.path.byte(0u64) != 47u8 {
         fail Error.InvalidRemote
     }
-    let pending = merge_pending(store.clone())?
+    let pending = merge_pending_lane(store.clone(), lane.clone())?
     if pending && !dry_run {
         fail Error.MergeInProgress
     }
@@ -653,7 +672,7 @@ pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> S
             }
         }
         mut_candidates.push(verified.head.clone())
-        let tips_max = bline.sync.maximal_tips(refs_after, mut_candidates)
+        let tips_max = bline.sync.maximal_tips(refs_after, lane_tip_ids(store.clone(), mut_candidates, lane.clone())?)
         if p_idx is .Some(pi) {
             mut_state.peer_tips[pi].tips = tips_max
         } else {
@@ -684,8 +703,8 @@ pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> S
                 all_tips.push(t.clone())
             }
         }
-        let tips_max = bline.sync.maximal_tips(all_refs.clone(), all_tips)
-        let head_now = s_load_head(store.clone())?
+        let tips_max = bline.sync.maximal_tips(all_refs.clone(), lane_tip_ids(store.clone(), all_tips, lane.clone())?)
+        let head_now = s_load_head_lane(store.clone(), lane.clone())?
         let live = scan_workspace(store.clone(), true)?
         let mut_clean = false
         if head_now is .Some(hid) {
@@ -708,14 +727,14 @@ pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> S
             }
             if mut_can_ff {
                 let target_manifest = read_checkpoint_manifest(store.clone(), tip.clone())?
-                let _summary = apply_manifest_to_workspace(store.clone(), live.manifest.clone(), target_manifest)?
-                s_set_head(store.clone(), tip.clone())?
+                let _summary = apply_manifest_to_workspace_lane(store.clone(), live.manifest.clone(), target_manifest, lane.clone())?
+                s_set_head_lane(store.clone(), lane.clone(), tip.clone())?
                 mut_ff_target = .Some(tip)
                 mut_ff_done = true
             }
         }
     }
-    let final_head = s_load_head(store.clone())?
+    let final_head = s_load_head_lane(store.clone(), lane.clone())?
     let final_refs = collect_local_refs(store.clone())?
     let state3 = s_load_remote_state(store.clone(), remote.name.clone())?
     let peers = Vec.new<PeerView>()
@@ -725,7 +744,8 @@ pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> S
         } else {
             .None
         }
-        let rel = bline.sync.relation_to_tips(final_refs.clone(), final_head.clone(), pt.tips.clone())
+        let lane_peer_tips = lane_tip_ids(store.clone(), pt.tips.clone(), lane.clone())?
+        let rel = bline.sync.relation_to_tips(final_refs.clone(), final_head.clone(), lane_peer_tips.clone())
         let rel_str = if rel == bline.sync.Relation.Same {
             "same".clone()
         } else if rel == bline.sync.Relation.Ahead {
@@ -738,7 +758,7 @@ pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> S
         peers.push(PeerView {
             author_key_id: pt.author_key_id.clone(),
             label: label,
-            tips: pt.tips.clone(),
+            tips: lane_peer_tips.clone(),
             relation: rel_str,
         })
     }
@@ -753,4 +773,20 @@ pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> S
         fast_forward_target: mut_ff_target,
         head: final_head,
     }
+}
+
+pub fn sync_push(store: bline.store.Store, remote_name: str, actor: str) -> SyncPushResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    return sync_push_lane(store, remote_name, actor, "main".clone())?
+}
+
+pub fn sync_pull(store: bline.store.Store, remote_name: str, dry_run: bool) -> SyncPullResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return sync_pull_lane(store, remote_name, dry_run, "main".clone())?
+}
+
+pub fn preflight_apply(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    preflight_apply_lane(store, current, target, "main".clone())?
+}
+
+pub fn apply_manifest_to_workspace(store: bline.store.Store, current: bline.snapshot.Manifest, target: bline.snapshot.Manifest) -> ApplySummary needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    return apply_manifest_to_workspace_lane(store, current, target, "main".clone())?
 }

@@ -265,7 +265,8 @@ pub fn sync_merge_lane(
             }
         }
         let refs = mf_refs(store.clone())?
-        let tips_max = bline.sync.maximal_tips(refs, all_tips)
+        let lane_tips = lane_tip_ids(store.clone(), all_tips, lane.clone())?
+        let tips_max = bline.sync.maximal_tips(refs, lane_tips)
         if tips_max.len() != 1u64 {
             fail Error.AmbiguousPeerTip
         }

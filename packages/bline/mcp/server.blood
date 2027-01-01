@@ -49,11 +49,11 @@ priv fn schema_rewind() -> str {
 }
 
 priv fn schema_sync_push() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\",\"description\":\"Operator-configured remote name\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\",\"description\":\"Operator-configured remote name\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
 }
 
 priv fn schema_sync_pull() -> str {
-    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to false; true verifies without mutating store or workspace\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main; currently main only\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
+    return "{\"type\":\"object\",\"properties\":{\"remote\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"Defaults to false; true verifies without mutating store or workspace\"},\"lane\":{\"type\":\"string\",\"description\":\"Optional lane id; defaults to main\"}},\"required\":[\"remote\"],\"additionalProperties\":false}"
 }
 
 priv fn schema_sync_merge() -> str {

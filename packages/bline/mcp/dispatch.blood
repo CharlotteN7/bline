@@ -810,8 +810,8 @@ priv fn h_rewind(store: bline.store.Store, args_json: str) -> str needs { std.sy
 }
 priv fn h_sync_push(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bline.engine.Error } {
     let args: SyncPushArgs = decode_args<SyncPushArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
-    let r = bline.engine.sync_push(store, args.remote, "agent:sync_push".clone())?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
+    let r = bline.engine.sync_push_lane(store, args.remote, "agent:sync_push".clone(), lane.clone())?
     let recips = Vec.new<PushRecipientJson>()
     for p in r.recipients.clone() {
         let err_code = if p.error is .Some(e) { bline.engine.error_code(e) } else { "".clone() }
@@ -838,9 +838,9 @@ priv fn map_pull_reports(items: Vec<bline.engine.PullBundleReport>) -> Vec<PullR
 
 priv fn h_sync_pull(store: bline.store.Store, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bline.engine.Error } {
     let args: SyncPullArgs = decode_args<SyncPullArgs>(args_json)?
-    let lane = require_main_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
+    let lane = bline.engine.s_require_lane(store.clone(), bline.engine.s_choose_lane(store.clone(), args.lane.clone())?)?
     let dry = if args.dry_run is .Some(v) { v } else { false }
-    let r = bline.engine.sync_pull(store, args.remote, dry)?
+    let r = bline.engine.sync_pull_lane(store, args.remote, dry, lane.clone())?
     let peers = Vec.new<PeerJson>()
     for p in r.peers.clone() {
         peers.push(PeerJson { author_key_id: p.author_key_id.clone(), label: opt_str(p.label.clone()), tips: p.tips.clone(), relation: p.relation.clone() })
